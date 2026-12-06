@@ -102,6 +102,59 @@ def rank_order_votes_array(scores: np.ndarray, top_m: int = 5) -> np.ndarray:
     return votes[0] if single else votes
 
 
+def reliability_gated_rank_votes_array(
+    scores: np.ndarray,
+    top_m: int = 5,
+    act_eps: float = 1e-5,
+    snr_floor: float = 0.35,
+    snr_scale: float = 1.25,
+) -> np.ndarray:
+    """Scale-invariant & dropout-safe rank-order votes gated by modality SNR & presence.
+
+    Combines:
+      1. Activity presence gate a = ||S||^2 / (||S||^2 + act_eps^2) -> 0 on dropped-out/silent input.
+      2. Scale-invariant sharpness/SNR gate ((max(S) - median(S)) / (std(S) + eps) - floor) / scale
+         clipped to [0, 1], which is mathematically invariant to positive rescaling (10x / 0.1x)
+         while down-weighting flat or noisy uniform-like outputs.
+    """
+    arr = np.asarray(scores, dtype=np.float64)
+    single = arr.ndim == 1
+    if single:
+        arr = arr[None, :]
+    votes = rank_order_votes_array(arr, top_m=top_m)
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    n2 = norms * norms
+    presence = n2 / (n2 + float(act_eps) * float(act_eps))
+    med = np.median(arr, axis=1, keepdims=True)
+    std = np.std(arr, axis=1, keepdims=True) + 1e-12
+    snr = (np.max(arr, axis=1, keepdims=True) - med) / std
+    sharpness = np.clip((snr - float(snr_floor)) / float(snr_scale), 0.0, 1.0)
+    gated = votes * (presence * sharpness)
+    return gated[0] if single else gated
+
+
+def reliability_gated_rank_fuse(
+    modality_scores: Sequence[np.ndarray],
+    top_m: int = 4,
+    act_eps: float = 1e-5,
+    snr_floor: float = 0.35,
+    snr_scale: float = 1.25,
+) -> np.ndarray:
+    """Fuse multiple modality score matrices [N, C] via reliability-gated rank votes."""
+    if not modality_scores:
+        raise ValueError("modality_scores must be non-empty")
+    out = np.zeros_like(np.asarray(modality_scores[0], dtype=np.float64))
+    for sc in modality_scores:
+        out += reliability_gated_rank_votes_array(
+            sc,
+            top_m=top_m,
+            act_eps=act_eps,
+            snr_floor=snr_floor,
+            snr_scale=snr_scale,
+        )
+    return out
+
+
 def compute_branch_shunting_activations(
     weights: np.ndarray,
     delayed_x: np.ndarray,

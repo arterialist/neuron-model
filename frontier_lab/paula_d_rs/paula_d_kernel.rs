@@ -1231,6 +1231,7 @@ fn cortex_v2_run_sample(
     has_res: &[u8],
     thresh: &[f64],
     out_feat: &mut [f64],
+    mut out_seq_opt: Option<&mut [f64]>,
     stored_x: &mut [f64],
 ) -> (f64, f64) {
     let h_num = cfg.h_neurons;
@@ -1372,6 +1373,9 @@ fn cortex_v2_run_sample(
             };
 
             out_feat[ph_base + h] += act_val;
+            if let Some(ref mut seq_buf) = out_seq_opt {
+                seq_buf[t * h_num + h] = act_val;
+            }
         }
 
         r_ptr = (r_ptr + 1) % r_hist_len;
@@ -1512,6 +1516,7 @@ pub unsafe extern "C" fn paula_d_cortex_v2_forward(
                         has_res_r,
                         thresh,
                         &mut out_chunk[local_i * feat_dim..(local_i + 1) * feat_dim],
+                        None,
                         &mut stored_x,
                     );
                     sp_sum += sp;
@@ -1534,5 +1539,679 @@ pub unsafe extern "C" fn paula_d_cortex_v2_forward(
     }
     if !out_synops_ptr.is_null() {
         *out_synops_ptr = tot_sy / m_f;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn paula_d_cortex_v2_forward_seq(
+    cfg_ptr: *const CortexV2Config,
+    x_ptr: *const f64,
+    m_samples: usize,
+    t_len: usize,
+    in_idx_ptr: *const i64,
+    in_w_ptr: *const f64,
+    in_d_ptr: *const f64,
+    rec_idx_ptr: *const i64,
+    rec_w_ptr: *const f64,
+    rec_d_ptr: *const usize,
+    inv_lambda_ptr: *const f64,
+    res_omega_ptr: *const f64,
+    thresh_ptr: *const f64,
+    out_feat_ptr: *mut f64,
+    out_seq_ptr: *mut f64,
+    out_sparsity_ptr: *mut f64,
+    out_synops_ptr: *mut f64,
+) {
+    let cfg = &*cfg_ptr;
+    let h_num = cfg.h_neurons;
+    let n_in = cfg.n_inputs;
+    let f_in = cfg.fan_in;
+    let f_rec = cfg.fan_rec;
+    let feat_dim = cfg.n_phases.max(1) * h_num;
+    let max_d = cfg.max_in_delay as isize;
+    let max_d_f = cfg.max_in_delay as f64;
+
+    let x_all = std::slice::from_raw_parts(x_ptr, m_samples * t_len * n_in);
+    let in_idx = std::slice::from_raw_parts(in_idx_ptr, h_num * f_in);
+    let in_w = std::slice::from_raw_parts(in_w_ptr, h_num * f_in);
+    let in_d = std::slice::from_raw_parts(in_d_ptr, h_num * f_in);
+    let rec_idx = if f_rec > 0 { std::slice::from_raw_parts(rec_idx_ptr, h_num * f_rec) } else { &[] };
+    let rec_w = if f_rec > 0 { std::slice::from_raw_parts(rec_w_ptr, h_num * f_rec) } else { &[] };
+    let rec_d = if f_rec > 0 { std::slice::from_raw_parts(rec_d_ptr, h_num * f_rec) } else { &[] };
+    let inv_lambda = std::slice::from_raw_parts(inv_lambda_ptr, h_num);
+    let res_omega = std::slice::from_raw_parts(res_omega_ptr, h_num);
+    let thresh = std::slice::from_raw_parts(thresh_ptr, h_num);
+    let out_feat = std::slice::from_raw_parts_mut(out_feat_ptr, m_samples * feat_dim);
+    let out_seq = std::slice::from_raw_parts_mut(out_seq_ptr, m_samples * t_len * h_num);
+
+    let mut c_rot = vec![0.0f64; h_num];
+    let mut s_rot = vec![0.0f64; h_num];
+    let mut has_res = vec![0u8; h_num];
+    for h in 0..h_num {
+        let w_res = res_omega[h];
+        if w_res.abs() > 1e-12 {
+            has_res[h] = 1;
+            let dec = (-inv_lambda[h]).exp();
+            let ang = w_res * inv_lambda[h];
+            c_rot[h] = dec * ang.cos();
+            s_rot[h] = dec * ang.sin();
+        }
+    }
+
+    let hf = h_num * f_in;
+    let mut in_d0 = vec![0isize; hf];
+    let mut in_d1 = vec![0isize; hf];
+    let mut in_fr = vec![0.0f64; hf];
+    for idx in 0..hf {
+        let dc = in_d[idx].clamp(0.0, max_d_f);
+        let d0 = dc.floor() as isize;
+        let d1 = (d0 + 1).min(max_d);
+        in_d0[idx] = d0;
+        in_d1[idx] = d1;
+        in_fr[idx] = dc - (d0 as f64);
+    }
+
+    let n_threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(m_samples.max(1));
+    let chunk_size = (m_samples + n_threads - 1) / n_threads;
+    let mut thread_stats = vec![(0.0f64, 0.0f64); n_threads];
+
+    thread::scope(|s| {
+        let mut rem_out = out_feat;
+        let mut rem_seq = out_seq;
+        let mut rem_stats = thread_stats.as_mut_slice();
+        for tid in 0..n_threads {
+            let start = tid * chunk_size;
+            if start >= m_samples {
+                break;
+            }
+            let count = (m_samples - start).min(chunk_size);
+            let (out_chunk, rest_out) = rem_out.split_at_mut(count * feat_dim);
+            let (seq_chunk, rest_seq) = rem_seq.split_at_mut(count * t_len * h_num);
+            rem_out = rest_out;
+            rem_seq = rest_seq;
+            let (st_slot, rest_st) = rem_stats.split_at_mut(1);
+            rem_stats = rest_st;
+
+            let in_d0_r = &in_d0;
+            let in_d1_r = &in_d1;
+            let in_fr_r = &in_fr;
+            let c_rot_r = &c_rot;
+            let s_rot_r = &s_rot;
+            let has_res_r = &has_res;
+
+            s.spawn(move || {
+                let mut stored_x = vec![0.0f64; t_len * n_in];
+                let mut sp_sum = 0.0f64;
+                let mut sy_sum = 0.0f64;
+                for local_i in 0..count {
+                    let m = start + local_i;
+                    let seq = &x_all[m * t_len * n_in..(m + 1) * t_len * n_in];
+                    let (sp, sy) = cortex_v2_run_sample(
+                        seq,
+                        t_len,
+                        cfg,
+                        in_idx,
+                        in_w,
+                        in_d0_r,
+                        in_d1_r,
+                        in_fr_r,
+                        rec_idx,
+                        rec_w,
+                        rec_d,
+                        inv_lambda,
+                        c_rot_r,
+                        s_rot_r,
+                        has_res_r,
+                        thresh,
+                        &mut out_chunk[local_i * feat_dim..(local_i + 1) * feat_dim],
+                        Some(&mut seq_chunk[local_i * t_len * h_num..(local_i + 1) * t_len * h_num]),
+                        &mut stored_x,
+                    );
+                    sp_sum += sp;
+                    sy_sum += sy;
+                }
+                st_slot[0] = (sp_sum, sy_sum);
+            });
+        }
+    });
+
+    let mut tot_sp = 0.0f64;
+    let mut tot_sy = 0.0f64;
+    for (sp, sy) in thread_stats {
+        tot_sp += sp;
+        tot_sy += sy;
+    }
+    let m_f = (m_samples.max(1)) as f64;
+    if !out_sparsity_ptr.is_null() {
+        *out_sparsity_ptr = tot_sp / m_f;
+    }
+    if !out_synops_ptr.is_null() {
+        *out_synops_ptr = tot_sy / m_f;
+    }
+}
+
+#[repr(C)]
+pub struct EdelayConfig {
+    pub h_neurons: usize,
+    pub n_inputs: usize,
+    pub fan_in: usize,
+    pub max_in_delay: usize,
+    pub n_phases: usize,
+    pub n_classes: usize,
+    pub shunting_enabled: i32,
+    pub feedback_mode: i32,
+    pub batch_size: usize,
+    pub psp_decay: f64,
+    pub shunting_eps: f64,
+    pub sub_slope: f64,
+    pub eta_w: f64,
+    pub eta_d: f64,
+    pub eta_out: f64,
+    pub weight_decay: f64,
+    pub delay_decay: f64,
+    pub momentum: f64,
+    pub grad_clip: f64,
+    pub consolidation_gamma: f64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn paula_d_edelay_train_epoch(
+    cfg_ptr: *const EdelayConfig,
+    x_ptr: *const f64,
+    y_ptr: *const i64,
+    order_ptr: *const i64,
+    m_samples: usize,
+    t_len: usize,
+    in_idx_ptr: *const i64,
+    in_w_ptr: *mut f64,
+    in_d_ptr: *mut f64,
+    inv_lambda_ptr: *const f64,
+    res_omega_ptr: *const f64,
+    thresh_ptr: *const f64,
+    w_out_ptr: *mut f64,
+    b_fb_ptr: *mut f64,
+    vel_w_ptr: *mut f64,
+    vel_d_ptr: *mut f64,
+    vel_out_ptr: *mut f64,
+    kappa_ptr: *mut f64,
+    out_loss_ptr: *mut f64,
+    out_acc_ptr: *mut f64,
+) {
+    let cfg = &*cfg_ptr;
+    let h_num = cfg.h_neurons;
+    let n_in = cfg.n_inputs;
+    let f_in = cfg.fan_in;
+    let n_ph = cfg.n_phases.max(1);
+    let n_cls = cfg.n_classes;
+    let feat_dim = n_ph * h_num;
+    let hf = h_num * f_in;
+    let max_d = cfg.max_in_delay as isize;
+    let max_d_f = cfg.max_in_delay as f64;
+    let shunt = cfg.shunting_enabled != 0;
+    let eps = cfg.shunting_eps;
+    let psp_d = cfg.psp_decay;
+    let bs = cfg.batch_size.max(1);
+
+    let x_all = std::slice::from_raw_parts(x_ptr, m_samples * t_len * n_in);
+    let y_all = std::slice::from_raw_parts(y_ptr, m_samples);
+    let order = std::slice::from_raw_parts(order_ptr, m_samples);
+    let in_idx = std::slice::from_raw_parts(in_idx_ptr, hf);
+    let in_w = std::slice::from_raw_parts_mut(in_w_ptr, hf);
+    let in_d = std::slice::from_raw_parts_mut(in_d_ptr, hf);
+    let inv_lambda = std::slice::from_raw_parts(inv_lambda_ptr, h_num);
+    let res_omega = std::slice::from_raw_parts(res_omega_ptr, h_num);
+    let thresh = std::slice::from_raw_parts(thresh_ptr, h_num);
+    let w_out = std::slice::from_raw_parts_mut(w_out_ptr, feat_dim * n_cls);
+    let b_fb = std::slice::from_raw_parts_mut(b_fb_ptr, n_cls * feat_dim);
+    let vel_w = std::slice::from_raw_parts_mut(vel_w_ptr, hf);
+    let vel_d = std::slice::from_raw_parts_mut(vel_d_ptr, hf);
+    let vel_out = std::slice::from_raw_parts_mut(vel_out_ptr, feat_dim * n_cls);
+    let kappa = std::slice::from_raw_parts_mut(kappa_ptr, h_num);
+
+    let mut c_rot = vec![0.0f64; h_num];
+    let mut s_rot = vec![0.0f64; h_num];
+    let mut has_res = vec![0u8; h_num];
+    for h in 0..h_num {
+        let w_res = res_omega[h];
+        if w_res.abs() > 1e-12 {
+            has_res[h] = 1;
+            let dec = (-inv_lambda[h]).exp();
+            let ang = w_res * inv_lambda[h];
+            c_rot[h] = dec * ang.cos();
+            s_rot[h] = dec * ang.sin();
+        }
+    }
+
+    let n_threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(bs);
+
+    let mut in_d0 = vec![0isize; hf];
+    let mut in_d1 = vec![0isize; hf];
+    let mut in_fr = vec![0.0f64; hf];
+    let mut phase_counts = vec![0usize; n_ph];
+    for t in 0..t_len {
+        let phase = ((t * n_ph) / t_len).min(n_ph - 1);
+        phase_counts[phase] += 1;
+    }
+    let phase_inv: Vec<f64> = phase_counts.iter().map(|&c| 1.0 / (c.max(1) as f64)).collect();
+
+    let mut acc_dw_in = vec![0.0f64; hf];
+    let mut acc_dd_in = vec![0.0f64; hf];
+    let mut acc_dw_out = vec![0.0f64; feat_dim * n_cls];
+    let mut acc_db_fb = vec![0.0f64; n_cls * feat_dim];
+
+    let mut total_loss = 0.0f64;
+    let mut total_correct = 0usize;
+
+    for b_start in (0..m_samples).step_by(bs) {
+        let b_end = (b_start + bs).min(m_samples);
+        let b_len = b_end - b_start;
+        for idx in 0..hf {
+            let dc = in_d[idx].clamp(0.0, max_d_f);
+            let d0 = dc.floor() as isize;
+            let d1 = (d0 + 1).min(max_d);
+            in_d0[idx] = d0;
+            in_d1[idx] = d1;
+            in_fr[idx] = dc - (d0 as f64);
+        }
+
+        acc_dw_in.fill(0.0);
+        acc_dd_in.fill(0.0);
+        acc_dw_out.fill(0.0);
+        if cfg.feedback_mode == 2 {
+            acc_db_fb.fill(0.0);
+        }
+
+        let t_cnt = n_threads.min(b_len.max(1));
+        let chunk = (b_len + t_cnt - 1) / t_cnt;
+        let mut t_dw_in = vec![vec![0.0f64; hf]; t_cnt];
+        let mut t_dd_in = vec![vec![0.0f64; hf]; t_cnt];
+        let mut t_dw_out = vec![vec![0.0f64; feat_dim * n_cls]; t_cnt];
+        let mut t_db_fb = if cfg.feedback_mode == 2 {
+            vec![vec![0.0f64; n_cls * feat_dim]; t_cnt]
+        } else {
+            Vec::new()
+        };
+        let mut t_metrics = vec![(0.0f64, 0usize); t_cnt];
+
+        {
+            let in_idx_r: &[i64] = in_idx;
+            let in_w_r: &[f64] = in_w;
+            let in_d0_r: &[isize] = &in_d0;
+            let in_d1_r: &[isize] = &in_d1;
+            let in_fr_r: &[f64] = &in_fr;
+            let inv_lambda_r = inv_lambda;
+            let c_rot_r: &[f64] = &c_rot;
+            let s_rot_r: &[f64] = &s_rot;
+            let has_res_r: &[u8] = &has_res;
+            let thresh_r = thresh;
+            let w_out_r: &[f64] = w_out;
+            let b_fb_r: &[f64] = b_fb;
+            let phase_inv_r: &[f64] = &phase_inv;
+            let ord_slice = &order[b_start..b_end];
+
+            thread::scope(|s| {
+                let mut rem_dw = t_dw_in.as_mut_slice();
+                let mut rem_dd = t_dd_in.as_mut_slice();
+                let mut rem_wo = t_dw_out.as_mut_slice();
+                let mut rem_bf = t_db_fb.as_mut_slice();
+                let mut rem_met = t_metrics.as_mut_slice();
+
+                for tid in 0..t_cnt {
+                    let s0 = tid * chunk;
+                    if s0 >= b_len {
+                        break;
+                    }
+                    let s1 = (s0 + chunk).min(b_len);
+                    let (dw_loc, rest_dw) = rem_dw.split_at_mut(1);
+                    let (dd_loc, rest_dd) = rem_dd.split_at_mut(1);
+                    let (wo_loc, rest_wo) = rem_wo.split_at_mut(1);
+                    let (met_loc, rest_met) = rem_met.split_at_mut(1);
+                    rem_dw = rest_dw;
+                    rem_dd = rest_dd;
+                    rem_wo = rest_wo;
+                    rem_met = rest_met;
+
+                    let bf_opt: Option<&mut [f64]> = if cfg.feedback_mode == 2 {
+                        let (bf_l, rest_bf) = rem_bf.split_at_mut(1);
+                        rem_bf = rest_bf;
+                        Some(&mut bf_l[0])
+                    } else {
+                        None
+                    };
+
+                    s.spawn(move || {
+                        let mut stored_x = vec![0.0f64; t_len * n_in];
+                        let mut psp_cur = vec![0.0f64; n_in];
+                        let mut s_mem = vec![0.0f64; h_num];
+                        let mut v_res = vec![0.0f64; h_num];
+                        let mut ew_s = vec![0.0f64; hf];
+                        let mut ew_v = vec![0.0f64; hf];
+                        let mut ed_s = vec![0.0f64; hf];
+                        let mut ed_v = vec![0.0f64; hf];
+                        let mut ew_ph = vec![0.0f64; n_ph * hf];
+                        let mut ed_ph = vec![0.0f64; n_ph * hf];
+                        let mut feat = vec![0.0f64; feat_dim];
+                        let mut x_del_buf = vec![0.0f64; f_in];
+                        let mut dx_dd_buf = vec![0.0f64; f_in];
+                        let mut logits = vec![0.0f64; n_cls];
+                        let mut probs = vec![0.0f64; n_cls];
+                        let mut l_sig = vec![0.0f64; feat_dim];
+
+                        let mut bf_loc = bf_opt;
+                        let mut loc_loss = 0.0f64;
+                        let mut loc_corr = 0usize;
+
+                        for local_k in s0..s1 {
+                            let sample_id = ord_slice[local_k] as usize;
+                            let seq = &x_all[sample_id * t_len * n_in..(sample_id + 1) * t_len * n_in];
+                            let y_true = (y_all[sample_id] as usize).min(n_cls - 1);
+
+                            psp_cur.fill(0.0);
+                            for t in 0..t_len {
+                                let base = t * n_in;
+                                for n in 0..n_in {
+                                    let xv = seq[base + n].max(0.0);
+                                    stored_x[base + n] = if psp_d > 0.0 {
+                                        let pv = psp_d * psp_cur[n] + xv;
+                                        psp_cur[n] = pv;
+                                        pv
+                                    } else {
+                                        xv
+                                    };
+                                }
+                            }
+
+                            s_mem.fill(0.0);
+                            v_res.fill(0.0);
+                            ew_s.fill(0.0);
+                            ew_v.fill(0.0);
+                            ed_s.fill(0.0);
+                            ed_v.fill(0.0);
+                            ew_ph.fill(0.0);
+                            ed_ph.fill(0.0);
+                            feat.fill(0.0);
+
+                            for t in 0..t_len {
+                                let t_i = t as isize;
+                                let phase = ((t * n_ph) / t_len).min(n_ph - 1);
+                                let ph_f_base = phase * h_num;
+                                let ph_e_base = phase * hf;
+
+                                for h in 0..h_num {
+                                    let ib = h * f_in;
+                                    let mut dot = 0.0f64;
+                                    let mut x_sq = 0.0f64;
+                                    for j in 0..f_in {
+                                        let syn_c = in_idx_r[ib + j] as usize;
+                                        let i0 = t_i - in_d0_r[ib + j];
+                                        let i1 = t_i - in_d1_r[ib + j];
+                                        let v0 = if i0 >= 0 { stored_x[(i0 as usize) * n_in + syn_c] } else { 0.0 };
+                                        let v1 = if i1 >= 0 { stored_x[(i1 as usize) * n_in + syn_c] } else { 0.0 };
+                                        let x_del = (1.0 - in_fr_r[ib + j]) * v0 + in_fr_r[ib + j] * v1;
+                                        x_del_buf[j] = x_del;
+                                        dx_dd_buf[j] = v1 - v0;
+                                        dot += in_w_r[ib + j] * x_del;
+                                        if shunt {
+                                            x_sq += x_del * x_del;
+                                        }
+                                    }
+
+                                    let x_norm = x_sq.sqrt();
+                                    let z_denom = if shunt { eps + x_norm } else { 1.0 };
+                                    let inv_z = 1.0 / z_denom;
+                                    let u_h = dot * inv_z;
+
+                                    let il = inv_lambda_r[h];
+                                    let one_m = 1.0 - il;
+                                    if has_res_r[h] != 0 {
+                                        let s_old = s_mem[h];
+                                        let v_old = v_res[h];
+                                        s_mem[h] = c_rot_r[h] * s_old - s_rot_r[h] * v_old + il * u_h;
+                                        v_res[h] = s_rot_r[h] * s_old + c_rot_r[h] * v_old;
+                                    } else {
+                                        s_mem[h] = one_m * s_mem[h] + il * u_h;
+                                    }
+
+                                    if s_mem[h] < -5.0 {
+                                        s_mem[h] = -5.0;
+                                    } else if s_mem[h] > 50.0 {
+                                        s_mem[h] = 50.0;
+                                    }
+
+                                    let g = (s_mem[h] - thresh_r[h]).max(0.0);
+                                    feat[ph_f_base + h] += g;
+                                    let psi = if s_mem[h] > thresh_r[h] { 1.0 } else { cfg.sub_slope };
+
+                                    let inv_xn = if shunt && x_norm > 1e-12 { 1.0 / x_norm } else { 0.0 };
+                                    for j in 0..f_in {
+                                        let idx = ib + j;
+                                        let x_del = x_del_buf[j];
+                                        let dx_dd = dx_dd_buf[j];
+                                        let du_dw = x_del * inv_z;
+                                        let du_dd = if shunt {
+                                            (in_w_r[idx] - u_h * (x_del * inv_xn)) * dx_dd * inv_z
+                                        } else {
+                                            in_w_r[idx] * dx_dd
+                                        };
+
+                                        if has_res_r[h] != 0 {
+                                            let ew_old_s = ew_s[idx];
+                                            let ew_old_v = ew_v[idx];
+                                            ew_s[idx] = c_rot_r[h] * ew_old_s - s_rot_r[h] * ew_old_v + il * du_dw;
+                                            ew_v[idx] = s_rot_r[h] * ew_old_s + c_rot_r[h] * ew_old_v;
+
+                                            let ed_old_s = ed_s[idx];
+                                            let ed_old_v = ed_v[idx];
+                                            ed_s[idx] = c_rot_r[h] * ed_old_s - s_rot_r[h] * ed_old_v + il * du_dd;
+                                            ed_v[idx] = s_rot_r[h] * ed_old_s + c_rot_r[h] * ed_old_v;
+                                        } else {
+                                            ew_s[idx] = one_m * ew_s[idx] + il * du_dw;
+                                            ed_s[idx] = one_m * ed_s[idx] + il * du_dd;
+                                        }
+
+                                        ew_ph[ph_e_base + idx] += psi * ew_s[idx];
+                                        ed_ph[ph_e_base + idx] += psi * ed_s[idx];
+                                    }
+                                }
+                            }
+
+                            for ph in 0..n_ph {
+                                let inv_c = phase_inv_r[ph];
+                                let fb = ph * h_num;
+                                for h in 0..h_num {
+                                    feat[fb + h] *= inv_c;
+                                }
+                            }
+
+                            // Forward logits & softmax
+                            let mut max_log = -1e30f64;
+                            for c in 0..n_cls {
+                                let mut s_val = 0.0f64;
+                                for q in 0..feat_dim {
+                                    s_val += feat[q] * w_out_r[q * n_cls + c];
+                                }
+                                logits[c] = s_val;
+                                if s_val > max_log {
+                                    max_log = s_val;
+                                }
+                            }
+                            let mut sum_exp = 0.0f64;
+                            let mut pred_c = 0usize;
+                            let mut best_log = logits[0];
+                            for c in 0..n_cls {
+                                if logits[c] > best_log {
+                                    best_log = logits[c];
+                                    pred_c = c;
+                                }
+                                let e = (logits[c] - max_log).exp();
+                                probs[c] = e;
+                                sum_exp += e;
+                            }
+                            let inv_sum = 1.0 / (sum_exp + 1e-12);
+                            for c in 0..n_cls {
+                                probs[c] *= inv_sum;
+                            }
+                            if pred_c == y_true {
+                                loc_corr += 1;
+                            }
+                            loc_loss -= (probs[y_true] + 1e-12).ln();
+
+                            // Output error e_c = y_c - prob_c (log-likelihood ascent!)
+                            let wo = &mut wo_loc[0];
+                            for c in 0..n_cls {
+                                let err_c = (if c == y_true { 1.0 } else { 0.0 }) - probs[c];
+                                probs[c] = err_c; // reuse buffer for err_c
+                                for q in 0..feat_dim {
+                                    wo[q * n_cls + c] += feat[q] * err_c;
+                                }
+                            }
+                            if let Some(ref mut bfl) = bf_opt_ref_helper(&mut bf_loc) {
+                                for c in 0..n_cls {
+                                    let err_c = probs[c];
+                                    let c_base = c * feat_dim;
+                                    for q in 0..feat_dim {
+                                        bfl[c_base + q] += err_c * feat[q];
+                                    }
+                                }
+                            }
+
+                            // Apical Broadcast Error Signal: L[q] = sum_c err_c * B_fb[c, q]
+                            l_sig.fill(0.0);
+                            for c in 0..n_cls {
+                                let err_c = probs[c];
+                                let c_base = c * feat_dim;
+                                for q in 0..feat_dim {
+                                    l_sig[q] += err_c * b_fb_r[c_base + q];
+                                }
+                            }
+
+                            let dw_l = &mut dw_loc[0];
+                            let dd_l = &mut dd_loc[0];
+                            for ph in 0..n_ph {
+                                let inv_c = phase_inv_r[ph];
+                                let fb = ph * h_num;
+                                let eb = ph * hf;
+                                for h in 0..h_num {
+                                    let lh = l_sig[fb + h] * inv_c;
+                                    let ib = h * f_in;
+                                    for j in 0..f_in {
+                                        let idx = ib + j;
+                                        dw_l[idx] += lh * ew_ph[eb + idx];
+                                        dd_l[idx] += lh * ed_ph[eb + idx];
+                                    }
+                                }
+                            }
+                        }
+                        met_loc[0] = (loc_loss, loc_corr);
+                    });
+                }
+            });
+        }
+
+        for tid in 0..t_cnt {
+            total_loss += t_metrics[tid].0;
+            total_correct += t_metrics[tid].1;
+            for idx in 0..hf {
+                acc_dw_in[idx] += t_dw_in[tid][idx];
+                acc_dd_in[idx] += t_dd_in[tid][idx];
+            }
+            for q in 0..(feat_dim * n_cls) {
+                acc_dw_out[q] += t_dw_out[tid][q];
+            }
+            if cfg.feedback_mode == 2 {
+                for q in 0..(n_cls * feat_dim) {
+                    acc_db_fb[q] += t_db_fb[tid][q];
+                }
+            }
+        }
+
+        let inv_b = 1.0 / (b_len as f64);
+        let mom = cfg.momentum;
+        let clip = cfg.grad_clip;
+
+        // Apply readout & optional Kolen-Pollack feedback update
+        let mut norm_wo_sq = 0.0f64;
+        for q in 0..(feat_dim * n_cls) {
+            let g = acc_dw_out[q] * inv_b - cfg.weight_decay * w_out[q];
+            norm_wo_sq += g * g;
+        }
+        let scale_wo = if clip > 0.0 && norm_wo_sq.sqrt() > clip {
+            clip / norm_wo_sq.sqrt()
+        } else {
+            1.0
+        };
+        for q in 0..(feat_dim * n_cls) {
+            let g = (acc_dw_out[q] * inv_b - cfg.weight_decay * w_out[q]) * scale_wo;
+            vel_out[q] = mom * vel_out[q] + g;
+            w_out[q] += cfg.eta_out * vel_out[q];
+        }
+        if cfg.feedback_mode == 2 {
+            for q in 0..(n_cls * feat_dim) {
+                let g = (acc_db_fb[q] * inv_b - cfg.weight_decay * b_fb[q]) * scale_wo;
+                b_fb[q] += cfg.eta_out * g;
+            }
+        }
+
+        // Apply local three-factor hidden weight & delay updates (with consolidation protection)
+        let mut norm_wi_sq = 0.0f64;
+        let mut norm_di_sq = 0.0f64;
+        for idx in 0..hf {
+            let gw = acc_dw_in[idx] * inv_b - cfg.weight_decay * in_w[idx];
+            let gd = acc_dd_in[idx] * inv_b - cfg.delay_decay * in_d[idx];
+            norm_wi_sq += gw * gw;
+            norm_di_sq += gd * gd;
+        }
+        let scale_wi = if clip > 0.0 && norm_wi_sq.sqrt() > clip {
+            clip / norm_wi_sq.sqrt()
+        } else {
+            1.0
+        };
+        let scale_di = if clip > 0.0 && norm_di_sq.sqrt() > clip {
+            clip / norm_di_sq.sqrt()
+        } else {
+            1.0
+        };
+
+        for h in 0..h_num {
+            let plast = 1.0 / (1.0 + cfg.consolidation_gamma * kappa[h]);
+            let ib = h * f_in;
+            let mut act_sum = 0.0f64;
+            for j in 0..f_in {
+                let idx = ib + j;
+                let gw = (acc_dw_in[idx] * inv_b - cfg.weight_decay * in_w[idx]) * scale_wi;
+                vel_w[idx] = mom * vel_w[idx] + gw;
+                in_w[idx] += (cfg.eta_w * plast) * vel_w[idx];
+
+                let gd = (acc_dd_in[idx] * inv_b - cfg.delay_decay * in_d[idx]) * scale_di;
+                vel_d[idx] = mom * vel_d[idx] + gd;
+                in_d[idx] = (in_d[idx] + (cfg.eta_d * plast) * vel_d[idx]).clamp(0.0, max_d_f);
+                act_sum += vel_w[idx].abs();
+            }
+            if cfg.consolidation_gamma > 0.0 {
+                kappa[h] += act_sum * 0.01;
+            }
+        }
+    }
+
+    let m_f = (m_samples.max(1)) as f64;
+    if !out_loss_ptr.is_null() {
+        *out_loss_ptr = total_loss / m_f;
+    }
+    if !out_acc_ptr.is_null() {
+        *out_acc_ptr = (total_correct as f64) * 100.0 / m_f;
+    }
+}
+
+#[inline]
+fn bf_opt_ref_helper<'a, 'b>(opt: &'b mut Option<&'a mut [f64]>) -> Option<&'b mut [f64]> {
+    match opt {
+        Some(s) => Some(*s),
+        None => None,
     }
 }

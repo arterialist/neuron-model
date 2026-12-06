@@ -547,12 +547,244 @@ def test_paula_d_v2_resonance_sfa_neurobench_and_columnar_order_invariance():
     R = rng.normal(size=(N, D))
     y = np.array([i % C for i in range(N)], dtype=np.int64)
     full = PAULADecorrelatedReadout(feat_dim=D, num_outputs=C, alpha=2.0)
-    col_iid = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0, n_phases=4)
-    col_seq = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0, n_phases=4)
+    col_iid = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0, n_phases=4, fast_gram_mode=True)
+    col_seq = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0, n_phases=4, fast_gram_mode=True)
+    col_wb = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0, n_phases=4, fast_gram_mode=False)
     assert col_iid.memory_bytes < full.P.nbytes / 4
 
     col_iid.fit_stream(R, y, batch_size=32)
+    col_wb.fit_stream(R, y, batch_size=32)
     for c in range(C):
         mask = y == c
         col_seq.fit_stream(R[mask], y[mask], batch_size=8)
     assert np.max(np.abs(col_iid.predict_scores(R) - col_seq.predict_scores(R))) < 1e-10
+    assert np.max(np.abs(col_iid.predict_scores(R) - col_wb.predict_scores(R))) < 1e-11
+
+    # Also verify exact < 1e-11 match against B=1 Sherman-Morrison for G=1
+    sm1 = PAULADecorrelatedReadout(feat_dim=D, num_outputs=C, alpha=2.0)
+    fg1 = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=1, alpha=2.0, fast_gram_mode=True)
+    sm1.fit_stream(R, y, batch_size=1)
+    fg1.fit_stream(R, y, batch_size=256)
+    assert np.max(np.abs(sm1.predict_scores(R) - fg1.predict_scores(R))) < 1e-11
+
+
+def test_reliability_gated_rank_fuse_scale_invariance_and_dropout_recovery():
+    from neuron.extensions.dendritic_paula import reliability_gated_rank_fuse
+
+    rng = np.random.default_rng(123)
+    N, C = 40, 10
+    y = rng.integers(0, C, size=N)
+    #Sharp signal in modality 1, weak/noisy in modality 2
+    s1 = rng.normal(0.0, 0.1, size=(N, C))
+    s1[np.arange(N), y] += 3.0
+    s2 = rng.normal(0.0, 0.1, size=(N, C))
+    s2[np.arange(N), y] += 2.5
+
+    base = reliability_gated_rank_fuse([s1, s2], top_m=4)
+    scaled_up = reliability_gated_rank_fuse([s1, s2 * 10.0], top_m=4)
+    scaled_dn = reliability_gated_rank_fuse([s1, s2 * 0.1], top_m=4)
+    assert np.max(np.abs(base - scaled_up)) < 1e-6
+    assert np.max(np.abs(base - scaled_dn)) < 1e-6
+
+    # Dropout of modality 2 (all zeros) must recover modality 1 cleanly!
+    fused_drop = reliability_gated_rank_fuse([s1, np.zeros_like(s2)], top_m=4)
+    acc_drop = float((fused_drop.argmax(axis=1) == y).mean())
+    assert acc_drop == 1.0
+
+
+def test_autonomous_branch_readout_context_free_reversal_and_lesion():
+    from frontier_lab.paula_delay_cortex import PAULAAutonomousBranchReadout
+
+    rng = np.random.default_rng(77)
+    D, C = 32, 4
+    # Construct separable features for two conflicting associations (Rule A and Rule B) on shared inputs
+    W_true_A = rng.normal(size=(D, C))
+    W_true_B = rng.normal(size=(D, C))
+
+    def make_batches(W_true, n_batches=10, bs=48):
+        out = []
+        for _ in range(n_batches):
+            X = rng.normal(size=(bs, D))
+            X /= np.linalg.norm(X, axis=1, keepdims=True) + 1e-8
+            y = (X @ W_true).argmax(axis=1)
+            out.append((X, y))
+        return out
+
+    ro = PAULAAutonomousBranchReadout(feat_dim=D, num_outputs=C, num_branches=4, alpha=1.0)
+    # Phase 1: Rule A (10 batches) - zero context vector!
+    for Xb, yb in make_batches(W_true_A, n_batches=10):
+        ro.step_stream_batch(Xb, yb)
+    assert ro.n_recruited == 1
+
+    # Phase 2: Unannounced Rule B (10 batches) - must autonomously recruit Branch 1
+    for Xb, yb in make_batches(W_true_B, n_batches=10):
+        ro.step_stream_batch(Xb, yb)
+    assert ro.n_recruited == 2
+    assert ro.active_branch == 1
+
+    # Phase 3: Unannounced return to Rule A - must switch back to Branch 0 within <= 2 batches!
+    p3_batches = make_batches(W_true_A, n_batches=6)
+    ro.step_stream_batch(*p3_batches[0])
+    if ro.active_branch != 0:
+        ro.step_stream_batch(*p3_batches[1])
+    assert ro.active_branch == 0, f"Expected auto switch back to Branch 0, got {ro.active_branch}"
+
+    # Verify high recall on Rule A, and causal collapse if Branch 0 is lesioned
+    X_val, y_val = make_batches(W_true_A, n_batches=1, bs=200)[0]
+    acc_intact = float((ro.predict_active(X_val).argmax(axis=1) == y_val).mean())
+    assert acc_intact > 0.85
+
+    ro.lesion_branch(0)
+    acc_lesioned = float((ro.predict_active(X_val).argmax(axis=1) == y_val).mean())
+    assert acc_lesioned < 0.45
+
+
+def test_paula_edelay_local_weight_and_delay_eligibility_reduces_loss():
+    from frontier_lab.paula_delay_cortex import (
+        HierarchicalA1A2PAULAD,
+        PAULADelayCortexV2,
+        PAULAeDelayCortex,
+    )
+
+    # 1. Verify forward_with_seq matches forward to machine precision
+    rng = np.random.default_rng(101)
+    X_rnd = (rng.random((6, 30, 12)) < 0.3).astype(np.float64)
+    v2 = PAULADelayCortexV2(n_inputs=12, h_neurons=32, fan_in=6, max_in_delay=10, n_phases=3, res_omega_max=2.0, seed=11)
+    f_only = v2.forward(X_rnd)
+    f_seq, seq_out = v2.forward_with_seq(X_rnd)
+    assert np.max(np.abs(f_only - f_seq)) < 1e-12
+    assert seq_out.shape == (6, 30, 32)
+
+    # 2. Construct pure timing-lag classification task where channel totals are IDENTICAL across classes!
+    #    Class 0: ch0 fires at t=5, ch1 fires at t=5 (gap 0)
+    #    Class 1: ch0 fires at t=5, ch1 fires at t=17 (gap 12)
+    #    Class 2: ch0 fires at t=17, ch1 fires at t=5 (gap -12)
+    n_samples, t_len, n_ch = 240, 32, 6
+    X = np.zeros((n_samples, t_len, n_ch), dtype=np.float64)
+    y = np.array([i % 3 for i in range(n_samples)], dtype=np.int64)
+    for i in range(n_samples):
+        jit = int(rng.integers(-1, 2))
+        if y[i] == 0:
+            X[i, 5 + jit, 0:2] = 1.0
+            X[i, 5 + jit, 2:4] = 1.0
+        elif y[i] == 1:
+            X[i, 5 + jit, 0:2] = 1.0
+            X[i, 17 + jit, 2:4] = 1.0
+        else:
+            X[i, 17 + jit, 0:2] = 1.0
+            X[i, 5 + jit, 2:4] = 1.0
+
+    X_tr, y_tr = X[:180], y[:180]
+    X_te, y_te = X[180:], y[180:]
+
+    # Compare PAULA-eDelay with feedback_mode="dfa" (zero weight transport) vs frozen delays/weights
+    ed_full = PAULAeDelayCortex(
+        n_inputs=n_ch, n_classes=3, h_neurons=48, fan_in=6, max_in_delay=18,
+        n_phases=3, shunting_enabled=True, shunting_eps=1e-9, psp_decay=0.5, res_omega_max=1.5,
+        lam_min=2.0, lam_max=5.0, tonotopic_frac=0.0, feedback_mode="dfa", seed=17,
+    )
+    ed_fixed_delay = PAULAeDelayCortex(
+        n_inputs=n_ch, n_classes=3, h_neurons=48, fan_in=6, max_in_delay=18,
+        n_phases=3, shunting_enabled=True, shunting_eps=1e-9, psp_decay=0.5, res_omega_max=1.5,
+        lam_min=2.0, lam_max=5.0, tonotopic_frac=0.0, feedback_mode="dfa", seed=17,
+    )
+
+    init_delays = ed_full.in_d.copy()
+    init_weights = ed_full.in_w.copy()
+
+    l0, _ = ed_full.train_epoch(X_tr, y_tr, batch_size=30, eta_w=0.08, eta_d=0.40, eta_out=0.08)
+    for _ in range(18):
+        lf, _ = ed_full.train_epoch(X_tr, y_tr, batch_size=30, eta_w=0.08, eta_d=0.40, eta_out=0.08)
+        ed_fixed_delay.train_epoch(X_tr, y_tr, batch_size=30, eta_w=0.08, eta_d=0.0, eta_out=0.08)
+
+    assert lf < l0 * 0.5, f"Expected substantial local training loss reduction: {l0:.4f} -> {lf:.4f}"
+    assert np.max(np.abs(ed_full.in_d - init_delays)) > 0.05
+    assert np.max(np.abs(ed_full.in_w - init_weights)) > 0.05
+    assert np.max(np.abs(ed_fixed_delay.in_d - init_delays)) == 0.0
+
+    acc_full = float((ed_full.predict_scores(X_te).argmax(axis=1) == y_te).mean())
+    assert acc_full > 0.90, f"Expected >90% on temporal lag discrimination via local eDelay, got {acc_full:.3f}"
+
+    # Verify exact 10x / 0.1x scale invariance preserved after local delay+weight learning
+    s_1 = ed_full.forward(X_te[:10])
+    s_10 = ed_full.forward(X_te[:10] * 10.0)
+    s_01 = ed_full.forward(X_te[:10] * 0.1)
+    assert np.max(np.abs(s_1 - s_10)) < 1e-4
+    assert np.max(np.abs(s_1 - s_01)) < 1e-3
+    assert np.array_equal(ed_full.predict_scores(X_te * 10.0).argmax(axis=1), ed_full.predict_scores(X_te).argmax(axis=1))
+    assert np.array_equal(ed_full.predict_scores(X_te * 0.1).argmax(axis=1), ed_full.predict_scores(X_te).argmax(axis=1))
+
+    # 3. Verify HierarchicalA1A2PAULAD scale invariance & shape
+    hier = HierarchicalA1A2PAULAD(raw_inputs=12, n_classes=3, use_on_off=True, h1=32, fan_in1=6, h2=24, fan_in2=8, n_phases=3, seed=7)
+    hf1 = hier.forward(X_rnd)
+    hf10 = hier.forward(X_rnd * 10.0)
+    assert hf1.shape == (6, 3 * (32 + 24))
+    assert np.max(np.abs(hf1 - hf10)) < 1e-3
+
+
+def test_paula_cortex_v3_divisive_softwta_scale_invariance_and_learning():
+    import pytest
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_cortex_v3 import (
+        PAULAAuditorySTRFCortex,
+        PAULADivisiveSoftWTALayer,
+        PAULADivisiveVisionCortex,
+        PAULAKrotovVisionCortex,
+        PitchEquivariantPAULAD,
+    )
+
+    # Force CPU for deterministic < 1e-4 precision check
+    layer = PAULADivisiveSoftWTALayer(
+        in_channels=2, out_channels=16, kernel_size=(3, 3), padding=(1, 1),
+        shunting_enabled=True, shunting_eps=1e-7, dual_polarity=True, device=torch.device("cpu"), seed=11,
+    )
+    rng = np.random.default_rng(7)
+    X = torch.from_numpy((rng.random((20, 2, 12, 12)) + 0.1).astype(np.float32))
+    cos_before = float((layer.forward(X) > 0).float().mean().item())
+    stats = layer.fit_unsupervised(X, epochs=3, batch_size=10, patches_per_item=32, lr=0.15, temp=0.12, seed=11)
+    assert stats["active_units"] >= 4
+    assert all(not p.requires_grad for p in [layer.weight])
+
+    out_1 = layer.forward(X)
+    out_10 = layer.forward(X * 10.0)
+    out_01 = layer.forward(X * 0.1)
+    assert float((out_1 - out_10).abs().max().item()) < 1e-4
+    assert float((out_1 - out_01).abs().max().item()) < 1e-3
+    assert cos_before > 0.0
+
+    # Audio STRF & Vision Cortex exact shape & scale invariance check
+    aud = PAULAAuditorySTRFCortex(c1=16, c2=24, c3=32, shunting_eps=1e-7, unsupervised_epochs=1, device="cpu", seed=11)
+    X_aud = (rng.random((6, 20, 28)) > 0.7).astype(np.float64) + 0.05
+    aud.fit_unsupervised(X_aud)
+    fa_1 = aud.extract_features(X_aud)
+    fa_10 = aud.extract_features(X_aud * 10.0)
+    assert fa_1.shape == (6, aud.feat_dim)
+    assert np.max(np.abs(fa_1 - fa_10)) < 1e-4
+
+    vis = PAULADivisiveVisionCortex(in_channels=3, c1=16, c2=24, c3=32, use_zca=True, unsupervised_epochs=1, device="cpu", seed=11)
+    X_vis = rng.uniform(0.0, 1.0, size=(8, 3, 16, 16)).astype(np.float32)
+    vis.fit_unsupervised(X_vis)
+    fv_1 = vis.extract_features(X_vis)
+    fv_10 = vis.extract_features(X_vis * 10.0)
+    assert fv_1.shape == (8, vis.feat_dim)
+    assert np.max(np.abs(fv_1 - fv_10)) < 1e-4
+
+    pe = PitchEquivariantPAULAD(
+        n_inputs=28,
+        scales=[dict(h_neurons=32, fan_in=8, max_in_delay=8, psp_decay=0.6, res_omega_max=2.0)],
+        freq_shifts=(-2, 0, 2), shunting_eps=1e-9, seed=11,
+    )
+    fp1 = pe.forward(X_aud)
+    fp10 = pe.forward(X_aud * 10.0)
+    assert fp1.shape == (6, pe.feat_dim)
+    assert np.max(np.abs(fp1 - fp10)) < 1e-4
+
+    kv = PAULAKrotovVisionCortex(in_channels=3, patch_size=4, k1=16, k2=8, use_v2=True, krotov_epochs=2, device="cpu", seed=11)
+    X_kv = rng.uniform(0.0, 1.0, size=(12, 3, 18, 18)).astype(np.float32)
+    kv.fit_unsupervised(X_kv, n_patches=500)
+    fk1 = kv.extract_features(X_kv)
+    fk10 = kv.extract_features(X_kv * 10.0)
+    fk01 = kv.extract_features(X_kv * 0.1)
+    assert fk1.shape == (12, kv.feat_dim)
+    assert np.max(np.abs(fk1 - fk10)) < 1e-4
+    assert np.max(np.abs(fk1 - fk01)) < 1e-4
