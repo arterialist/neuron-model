@@ -618,6 +618,7 @@ class ColumnarBlockDecorrelatedReadout:
         alpha: float = 1.0,
         use_rank_fusion: bool = False,
         top_m_rank: int = 5,
+        n_phases: int = 1,
     ):
         self.D = int(feat_dim)
         self.C = int(num_outputs)
@@ -625,12 +626,23 @@ class ColumnarBlockDecorrelatedReadout:
         self.alpha = float(alpha)
         self.use_rank_fusion = bool(use_rank_fusion)
         self.top_m_rank = int(top_m_rank)
+        self.n_phases = int(max(1, n_phases))
 
-        edges = np.linspace(0, self.D, self.G + 1, dtype=int)
-        self.slices = [(int(edges[i]), int(edges[i + 1])) for i in range(self.G)]
+        if self.n_phases > 1 and self.D % self.n_phases == 0:
+            h_total = self.D // self.n_phases
+            h_edges = np.linspace(0, h_total, self.G + 1, dtype=int)
+            self.col_indices = []
+            for i in range(self.G):
+                ha, hb = int(h_edges[i]), int(h_edges[i + 1])
+                idx_list = [np.arange(ph * h_total + ha, ph * h_total + hb, dtype=np.intp) for ph in range(self.n_phases)]
+                self.col_indices.append(np.concatenate(idx_list))
+        else:
+            edges = np.linspace(0, self.D, self.G + 1, dtype=int)
+            self.col_indices = [np.arange(int(edges[i]), int(edges[i + 1]), dtype=np.intp) for i in range(self.G)]
+
         self.columns = [
-            PAULADecorrelatedReadout(feat_dim=b - a, num_outputs=self.C, alpha=self.alpha, decorrelate=True)
-            for a, b in self.slices
+            PAULADecorrelatedReadout(feat_dim=len(idx), num_outputs=self.C, alpha=self.alpha, decorrelate=True)
+            for idx in self.col_indices
         ]
 
     @property
@@ -643,15 +655,15 @@ class ColumnarBlockDecorrelatedReadout:
 
     def fit_stream(self, R: np.ndarray, y: np.ndarray, batch_size: int = 256) -> None:
         R_arr = np.asarray(R, dtype=np.float64)
-        for (a, b), col in zip(self.slices, self.columns):
-            col.fit_stream(R_arr[:, a:b], y, batch_size=batch_size)
+        for idx, col in zip(self.col_indices, self.columns):
+            col.fit_stream(R_arr[:, idx], y, batch_size=batch_size)
 
     def predict_scores(self, R: np.ndarray, use_rank: Optional[bool] = None) -> np.ndarray:
         R_arr = np.asarray(R, dtype=np.float64)
         rank_flag = self.use_rank_fusion if use_rank is None else bool(use_rank)
         out = np.zeros((len(R_arr), self.C), dtype=np.float64)
-        for (a, b), col in zip(self.slices, self.columns):
-            sc = col.predict_scores(R_arr[:, a:b], use_rank=False)
+        for idx, col in zip(self.col_indices, self.columns):
+            sc = col.predict_scores(R_arr[:, idx], use_rank=False)
             if rank_flag:
                 out += rank_order_votes_array(sc, top_m=self.top_m_rank)
             else:

@@ -547,8 +547,8 @@ def test_paula_d_v2_resonance_sfa_neurobench_and_columnar_order_invariance():
     R = rng.normal(size=(N, D))
     y = np.array([i % C for i in range(N)], dtype=np.int64)
     full = PAULADecorrelatedReadout(feat_dim=D, num_outputs=C, alpha=2.0)
-    col_iid = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0)
-    col_seq = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0)
+    col_iid = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0, n_phases=4)
+    col_seq = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=8, alpha=2.0, n_phases=4)
     assert col_iid.memory_bytes < full.P.nbytes / 4
 
     col_iid.fit_stream(R, y, batch_size=32)
