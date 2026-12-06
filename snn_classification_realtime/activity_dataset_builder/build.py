@@ -15,11 +15,15 @@ from neuron.nn_core import NNCore
 from neuron.network_config import NetworkConfig
 from neuron.ablation_registry import get_neuron_class_for_ablation
 from neuron import setup_neuron_logger
+from neuron._rust_bridge import get_rust_module
 from cli.web_viz.config import WebVizConfig
 from cli.web_viz.server import NeuralNetworkWebServer
 
 from snn_classification_realtime.core.config import DatasetConfig
-from snn_classification_realtime.activity_dataset_builder.datasets import HDF5TensorRecorder
+from snn_classification_realtime.activity_dataset_builder.datasets import (
+    CompactActivityRecorder,
+    HDF5TensorRecorder,
+)
 from snn_classification_realtime.activity_dataset_builder.vision_datasets import (
     load_dataset_by_name,
 )
@@ -452,24 +456,43 @@ def run_build(config: dict[str, Any]) -> None:
         dataset_base=dataset_base,
     )
 
+    rust_mod = get_rust_module()
+    storage_format = cfg.get("storage_format") or ("pact" if rust_mod is not None else "hdf5")
+    storage_dtype = cfg.get("storage_dtype", "float32")
+    if storage_format == "pact" and rust_mod is None:
+        storage_format = "hdf5"
+
     if resume_dir:
         dataset_dir = os.path.abspath(resume_dir)
         if not os.path.isdir(dataset_dir):
             if not silent:
                 print(f"Resume directory not found: {dataset_dir}")
             return
+        pact_path = os.path.join(dataset_dir, "activity_dataset.pact")
         h5_path = os.path.join(dataset_dir, "activity_dataset.h5")
-        if not os.path.isfile(h5_path):
+        use_pact_resume = os.path.isfile(pact_path) and rust_mod is not None
+        if not use_pact_resume and not os.path.isfile(h5_path):
             if not silent:
-                print(f"Cannot resume: missing {h5_path}")
+                print(f"Cannot resume: missing {h5_path} (or {pact_path})")
             return
 
         manifest = load_manifest(dataset_dir)
         interrupted: dict[str, Any] | None = None
 
-        with h5py.File(h5_path, "r") as hf:
-            n_rows = int(hf["u"].shape[0])
-            interrupted_h5 = _identity_from_h5_attrs(hf)
+        if use_pact_resume:
+            import json as _json
+
+            rd = rust_mod.PactReader.open(pact_path)
+            try:
+                n_rows = int(rd.num_samples)
+                attrs_dict = _json.loads(rd.attrs_json)
+                interrupted_h5 = _identity_from_h5_attrs(type("_Attrs", (), {"attrs": attrs_dict})())
+            finally:
+                rd.close()
+        else:
+            with h5py.File(h5_path, "r") as hf:
+                n_rows = int(hf["u"].shape[0])
+                interrupted_h5 = _identity_from_h5_attrs(hf)
 
         if manifest:
             interrupted = _manifest_identity(manifest)
@@ -478,7 +501,7 @@ def run_build(config: dict[str, Any]) -> None:
                     print(
                         "Resume refused: activity_build_state.json is missing required "
                         "fields (tick_ms, use_multiprocessing, …). Delete it only if "
-                        "activity_dataset.h5 has the full set of build_* attributes."
+                        "the dataset file has the full set of build_* attributes."
                     )
                 return
             errs = _identity_mismatch_errors(interrupted, current_identity)
@@ -496,7 +519,7 @@ def run_build(config: dict[str, Any]) -> None:
             if interrupted is None:
                 if not silent:
                     print(
-                        "Resume refused: missing activity_build_state.json and HDF5 does not "
+                        "Resume refused: missing activity_build_state.json and dataset does not "
                         "contain the full set of build_* attributes (need a dataset started with "
                         "the current tool), or pass a matching manifest."
                     )
@@ -517,7 +540,7 @@ def run_build(config: dict[str, Any]) -> None:
             )
             if not silent:
                 print(
-                    f"No manifest; inferred checkpoint from HDF5 rows={n_rows} -> "
+                    f"No manifest; inferred checkpoint from dataset rows={n_rows} -> "
                     f"committed={committed}, resume_label={resume_next_label_idx}. "
                     "Writing activity_build_state.json."
                 )
@@ -538,13 +561,21 @@ def run_build(config: dict[str, Any]) -> None:
         if committed > n_rows:
             if not silent:
                 print(
-                    f"Cannot resume: manifest committed ({committed}) exceeds HDF5 rows ({n_rows})."
+                    f"Cannot resume: manifest committed ({committed}) exceeds dataset rows ({n_rows})."
                 )
             return
 
-        recorder = HDF5TensorRecorder(
-            dataset_dir, network_sim.network, ablation_name=ablation_name
-        )
+        if use_pact_resume:
+            recorder = CompactActivityRecorder(
+                dataset_dir,
+                network_sim.network,
+                ablation_name=ablation_name,
+                storage_dtype=storage_dtype,
+            )
+        else:
+            recorder = HDF5TensorRecorder(
+                dataset_dir, network_sim.network, ablation_name=ablation_name
+            )
         try:
             recorder.open_existing_for_resume(
                 truncate_to=committed,
@@ -571,16 +602,29 @@ def run_build(config: dict[str, Any]) -> None:
         manifest = _manifest_skeleton(current_identity)
         save_manifest(dataset_dir, manifest)
         build_meta = dict(current_identity)
-        recorder = HDF5TensorRecorder(
-            dataset_dir,
-            network_sim.network,
-            ablation_name=ablation_name,
-            build_meta=build_meta,
-        )
+        if storage_format == "pact" and rust_mod is not None:
+            recorder = CompactActivityRecorder(
+                dataset_dir,
+                network_sim.network,
+                ablation_name=ablation_name,
+                build_meta=build_meta,
+                storage_dtype=storage_dtype,
+            )
+            out_label = "PACT"
+            out_file = f"{dataset_dir}/activity_dataset.pact"
+        else:
+            recorder = HDF5TensorRecorder(
+                dataset_dir,
+                network_sim.network,
+                ablation_name=ablation_name,
+                build_meta=build_meta,
+            )
+            out_label = "HDF5"
+            out_file = f"{dataset_dir}/activity_dataset.h5"
         resume_next_label_idx = 0
         if not silent:
             print(
-                f"Recording to HDF5: {dataset_dir}/activity_dataset.h5 "
+                f"Recording to {out_label}: {out_file} "
                 f"(shuffle_seed={shuffle_seed})"
             )
 
@@ -599,6 +643,24 @@ def run_build(config: dict[str, Any]) -> None:
 
     if not silent:
         print("Starting collection loop ...")
+
+    use_rust_batch = (
+        isinstance(recorder, CompactActivityRecorder)
+        and tick_ms <= 0
+        and not start_web_server
+        and not export_network_states
+        and use_multiprocessing
+        and rust_mod is not None
+        and fresh_run_per_image
+    )
+    rust_batch_engine = None
+    if use_rust_batch:
+        try:
+            abl_arg = None if not ablation_name or ablation_name == "none" else ablation_name
+            rust_batch_engine = rust_mod.RustNetworkEngine.from_json(net_path, abl_arg)
+        except Exception:
+            use_rust_batch = False
+            rust_batch_engine = None
 
     labels_pbar = tqdm(plan, desc="Labels", leave=False, disable=silent)
 
@@ -644,7 +706,46 @@ def run_build(config: dict[str, Any]) -> None:
             label_tasks.append((task, label_idx, img_pos, global_sample_counter))
             global_sample_counter += 1
 
-        if use_multiprocessing and len(label_tasks) > 1:
+        if use_rust_batch and rust_batch_engine is not None:
+            sample_indices = []
+            labels_batch = []
+            samples_nids = []
+            samples_sids = []
+            samples_infos = []
+            for task, lbl_i, _img_pos, g_idx in label_tasks:
+                img_idx = task[0]
+                image_tensor, _ = ds_train[img_idx]
+                sigs = image_to_signals(
+                    image_tensor,
+                    input_layer_ids,
+                    input_synapses_per_neuron,
+                    network_sim,
+                    dataset_config,
+                )
+                sample_indices.append(int(g_idx))
+                labels_batch.append(int(lbl_i))
+                samples_nids.append([int(s[0]) for s in sigs])
+                samples_sids.append([int(s[1]) for s in sigs])
+                samples_infos.append([float(s[2]) for s in sigs])
+
+            recorder._ensure_writer(ticks_per_image)
+            rust_batch_engine.simulate_batch_to_pact(
+                sample_indices,
+                labels_batch,
+                samples_nids,
+                samples_sids,
+                samples_infos,
+                int(ticks_per_image),
+                recorder.writer,
+            )
+            recorder.flush()
+            samples_pbar.update(len(label_tasks))
+            if not silent:
+                tqdm.write(
+                    f"Label {label_idx} processing complete - {len(label_tasks)} samples processed (Rust batch)"
+                )
+
+        elif use_multiprocessing and len(label_tasks) > 1:
             num_processes = min(mp.cpu_count(), len(label_tasks))
             manager = Manager()
             progress_queue = manager.Queue()
@@ -850,11 +951,13 @@ def run_build(config: dict[str, Any]) -> None:
         min(images_per_label, len(indices))
         for indices in label_to_indices.values()
     )
-    if not silent:
-        print(
-            f"HDF5 dataset complete -> {dataset_dir}/activity_dataset.h5 ({sample_count} compressed samples)"
-        )
     recorder.close()
+    if not silent:
+        fmt_name = "PACT" if isinstance(recorder, CompactActivityRecorder) else "HDF5"
+        out_p = getattr(recorder, "pact_path", None) or getattr(recorder, "h5_path", "")
+        print(
+            f"{fmt_name} dataset complete -> {out_p} ({sample_count} compressed samples)"
+        )
 
     if not silent:
         print("Done.")

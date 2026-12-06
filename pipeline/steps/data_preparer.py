@@ -118,7 +118,10 @@ class DataPreparerStep(PipelineStep):
             logs.append(f"Train samples: {num_train}, Test samples: {num_test}")
 
             def _data_path(name: str) -> Path:
-                """Resolve path for .pt or .pt.gz (prepared data uses gzip)."""
+                """Resolve path for .pdat, .pt.gz, or .pt."""
+                pdat = structured_dir / f"{name}.pdat"
+                if pdat.exists():
+                    return pdat
                 gz = structured_dir / f"{name}.pt.gz"
                 return gz if gz.exists() else structured_dir / f"{name}.pt"
 

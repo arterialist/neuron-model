@@ -6,9 +6,14 @@ input mapping, signals, and workers.
 """
 
 from snn_classification_realtime.core.config import DatasetConfig
-from snn_classification_realtime.activity_dataset_builder.datasets import HDF5TensorRecorder, LazyActivityDataset
+from snn_classification_realtime.activity_dataset_builder.datasets import (
+    CompactActivityRecorder,
+    HDF5TensorRecorder,
+    LazyActivityDataset,
+)
 
 __all__ = [
+    "CompactActivityRecorder",
     "DatasetConfig",
     "HDF5TensorRecorder",
     "LazyActivityDataset",

@@ -150,6 +150,7 @@ class NetworkTopology:
         Converts ID-based connections to Direct-Reference connections.
         Call this AFTER creating all neurons.
         """
+        self._topo_version = getattr(self, "_topo_version", 0) + 1
         self.connection_cache.clear()
         self.fast_connection_cache.clear()
         for neuron in self.neurons.values():
@@ -298,7 +299,11 @@ class NetworkTopology:
             d["plast"] = 0.0
             d["mod"] = np.zeros(2, dtype=np.float64)
         by_n: dict = {}
+        nids_arr = []
+        sids_arr = []
         for i, (nid, sid) in enumerate(keys):
+            nids_arr.append(int(nid))
+            sids_arr.append(int(sid))
             if nid in self.neurons:
                 by_n.setdefault(nid, []).append((sid, i))
         groups = []
@@ -307,6 +312,7 @@ class NetworkTopology:
             rows = np.fromiter((r for _, r in items), dtype=np.intp, count=len(items))
             groups.append((self.neurons[nid].input_buffer, syn, rows))
         cache = {"nkeys": n, "keys": keys, "row_of": row_of,
+                 "nids": nids_arr, "sids": sids_arr,
                  "info": info, "plast": plast, "mod": mod, "groups": groups}
         self._ext_vec = cache
         return cache
@@ -413,6 +419,79 @@ class NeuronNetwork:
             ),  # Total network firing rate
         }
 
+        # Rust acceleration runtime state (lazily compiled on eligible run_tick)
+        self._rust_engine = None
+        self._rust_topo_sig = None
+        self._rust_dirty_objects = []
+
+    def _ensure_rust_engine(self):
+        from ._rust_bridge import (
+            build_rust_engine,
+            can_accelerate_network,
+            sync_and_detach_rust,
+        )
+
+        engine = getattr(self, "_rust_engine", None)
+        if not hasattr(self, "_rust_dirty_objects"):
+            self._rust_dirty_objects = []
+        topo = self.network
+        topo_sig = (
+            len(topo.neurons),
+            len(topo.connections),
+            getattr(topo, "_topo_version", 0),
+        )
+
+        if engine is not None:
+            if getattr(self, "_rust_topo_sig", None) != topo_sig:
+                sync_and_detach_rust(self)
+                engine = None
+            else:
+                # Check if Python queues or neuron types became ineligible
+                for slot in self.retrograde_wheel:
+                    if slot:
+                        sync_and_detach_rust(self)
+                        return None
+                for slot in self.presynaptic_wheel:
+                    if slot:
+                        for sig in slot:
+                            ev = getattr(sig, "event", None)
+                            if not (isinstance(ev, tuple) and len(ev) == 3):
+                                sync_and_detach_rust(self)
+                                return None
+                        for sig in slot:
+                            ev = sig.event
+                            engine.queue_pre_event(int(ev[0]), int(ev[1]), float(ev[2]), int(sig.arrival_tick))
+                        slot.clear()
+                for n in topo.neurons.values():
+                    if n.propagation_queue or getattr(n, "_debug_ticks", False):
+                        sync_and_detach_rust(self)
+                        return None
+                return engine
+
+        if can_accelerate_network(self):
+            engine = build_rust_engine(self)
+            self._rust_engine = engine
+            self._rust_topo_sig = topo_sig
+            return engine
+        return None
+
+    def __getstate__(self):
+        from ._rust_bridge import sync_and_detach_rust
+
+        if getattr(self, "_rust_engine", None) is not None:
+            sync_and_detach_rust(self)
+        state = self.__dict__.copy()
+        state["_rust_engine"] = None
+        state["_rust_topo_sig"] = None
+        state["_rust_dirty_objects"] = []
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._rust_engine = None
+        self._rust_topo_sig = None
+        self._rust_dirty_objects = []
+
     def set_external_input(
         self,
         neuron_id: int,
@@ -445,6 +524,87 @@ class NeuronNetwork:
 
     def run_tick(self) -> Dict[str, Any]:
         """Execute one simulation tick and return activity summary."""
+        engine = self._ensure_rust_engine()
+        if engine is not None:
+            from ._rust_bridge import sync_dirty_caches_to_rust
+
+            sync_dirty_caches_to_rust(self)
+            topo = self.network
+            if hasattr(topo, "_ensure_ext_vectorized"):
+                vec = topo._ensure_ext_vectorized()
+                info_a, plast_a, mod_a = vec["info"], vec["plast"], vec["mod"]
+                if info_a.any() or plast_a.any() or mod_a.any():
+                    if vec.get("_rust_reg_engine") is not engine:
+                        engine.register_external_keys(vec["nids"], vec["sids"])
+                        vec["_rust_reg_engine"] = engine
+                    engine.set_registered_external_inputs(
+                        info_a.tobytes(),
+                        plast_a.tobytes(),
+                        mod_a.tobytes(),
+                        int(mod_a.shape[1]),
+                    )
+                    info_a.fill(0.0)
+                    plast_a.fill(0.0)
+                    mod_a.fill(0.0)
+            else:
+                for (nid, sid), input_data in topo.external_inputs.items():
+                    info = input_data.get("info", 0.0)
+                    plast = input_data.get("plast", 0.0)
+                    mod = input_data.get("mod")
+                    mod_nonzero = mod is not None and any(mod)
+                    if info == 0.0 and plast == 0.0 and not mod_nonzero:
+                        continue
+                    engine.set_external_input(
+                        int(nid),
+                        int(sid),
+                        float(info),
+                        float(plast),
+                        [float(x) for x in mod] if mod_nonzero else None,
+                    )
+                    input_data["info"] = 0.0
+                    input_data["plast"] = 0.0
+                    if mod is not None:
+                        mod[...] = 0.0
+
+            (
+                tick,
+                fired_neurons,
+                arrived_signals,
+                traveling_signals,
+                new_signals,
+                total_activity,
+                total_events,
+                presynaptic_events,
+                retrograde_events,
+            ) = engine.step_tick()
+
+            self.current_tick = int(tick) + 1
+            if self.record_history:
+                self.history["ticks"].append(int(tick))
+                all_s = engine.get_all_s()
+                all_o = engine.get_all_o()
+                all_f = engine.get_all_f_avg()
+                for idx, neuron_id in enumerate(engine.idx_to_id):
+                    st = self.history["neuron_states"][neuron_id]
+                    st["membrane_potential"].append(all_s[idx])
+                    o_val = all_o[idx]
+                    st["firing"].append(1 if o_val > 0 else 0)
+                    st["firing_rate"].append(all_f[idx])
+                    st["output"].append(o_val)
+                self.history["network_activity"].append(total_activity)
+
+            return {
+                "tick": int(tick),
+                "fired_neurons": fired_neurons,
+                "arrived_signals": arrived_signals,
+                "traveling_signals": traveling_signals,
+                "new_signals": new_signals,
+                "total_activity": total_activity,
+                "total_events": total_events,
+                "presynaptic_events": presynaptic_events,
+                "retrograde_events": retrograde_events,
+            }
+
         # 1. Pop Events for this Tick O(1) - Split Wheels
         slot = self.current_tick % self.wheel_size
         pre_signals = self.presynaptic_wheel[slot]
@@ -637,6 +797,57 @@ class NeuronNetwork:
 
         return activity_log
 
+    def run_ticks_record(
+        self,
+        num_ticks: int,
+        signals: List[Tuple[int, int, float]],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Run `num_ticks` with fixed per-tick `signals` and return `(u_buf, t_ref_buf, fr_buf, spike_arr)`."""
+        engine = self._ensure_rust_engine()
+        if engine is not None:
+            from ._rust_bridge import sync_dirty_caches_to_rust
+
+            sync_dirty_caches_to_rust(self)
+            ext_nids = [int(nid) for nid, _sid, _val in signals]
+            ext_sids = [int(sid) for _nid, sid, _val in signals]
+            ext_infos = [float(val) for _nid, _sid, val in signals]
+            u_b, tr_b, fr_b, sp_b = engine.simulate_ticks_record(
+                int(num_ticks), ext_nids, ext_sids, ext_infos
+            )
+            self.current_tick = int(engine.current_tick)
+            n_neurons = int(engine.n_neurons)
+            u_buf = np.frombuffer(u_b, dtype=np.float32).reshape(num_ticks, n_neurons).copy()
+            t_ref_buf = np.frombuffer(tr_b, dtype=np.float32).reshape(num_ticks, n_neurons).copy()
+            fr_buf = np.frombuffer(fr_b, dtype=np.float32).reshape(num_ticks, n_neurons).copy()
+            spike_arr = np.frombuffer(sp_b, dtype=np.int32).copy()
+            return u_buf, t_ref_buf, fr_buf, spike_arr
+
+        # Pure-Python fallback
+        neurons = self.network.neurons
+        n_neurons = len(neurons)
+        uid_to_idx = {uid: i for i, uid in enumerate(neurons.keys())}
+        u_buf = np.zeros((num_ticks, n_neurons), dtype=np.float32)
+        t_ref_buf = np.zeros((num_ticks, n_neurons), dtype=np.float32)
+        fr_buf = np.zeros((num_ticks, n_neurons), dtype=np.float32)
+        spikes: List[Tuple[int, int]] = []
+        for t in range(num_ticks):
+            for nid, sid, val in signals:
+                self.set_external_input(nid, sid, val)
+            self.run_tick()
+            for uid, neuron in neurons.items():
+                idx = uid_to_idx[uid]
+                u_buf[t, idx] = neuron.S
+                t_ref_buf[t, idx] = neuron.t_ref
+                fr_buf[t, idx] = neuron.F_avg
+                if neuron.O > 0:
+                    spikes.append((t, idx))
+        spike_arr = (
+            np.array(spikes, dtype=np.int32).flatten()
+            if spikes
+            else np.zeros((0,), dtype=np.int32)
+        )
+        return u_buf, t_ref_buf, fr_buf, spike_arr
+
     def reset_simulation(self):
         """Reset the simulation to initial state."""
         self.current_tick = 0
@@ -646,23 +857,37 @@ class NeuronNetwork:
         for slot in self.retrograde_wheel:
             slot.clear()
 
-        # Reset neuron states
-        for neuron_id, neuron in self.network.neurons.items():
-            neuron.S = 0.0
-            neuron.O = 0.0
-            neuron.t_last_fire = -np.inf
-            neuron.F_avg = 0.0
-            neuron.M_vector = np.zeros(neuron.params.num_neuromodulators)
-            neuron.r = neuron.params.r_base
-            neuron.b = neuron.params.b_base
-            neuron.t_ref = neuron.upper_t_ref_bound
-            neuron.propagation_queue.clear()
-            neuron.input_buffer.fill(0.0)
-            # Opt-in intracellular extensions own state beyond the scalar soma.
-            # Ordinary neurons have no hook and keep the existing reset path.
-            reset_extra = getattr(neuron, "reset_additional_state", None)
-            if reset_extra is not None:
-                reset_extra()
+        engine = getattr(self, "_rust_engine", None)
+        if engine is not None:
+            engine.reset_simulation()
+            dirty = getattr(self, "_rust_dirty_objects", None)
+            if dirty:
+                dirty.clear()
+            for neuron in self.network.neurons.values():
+                neuron._m_vec_cache = None
+                neuron.propagation_queue.clear()
+                neuron.input_buffer.fill(0.0)
+                reset_extra = getattr(neuron, "reset_additional_state", None)
+                if reset_extra is not None:
+                    reset_extra()
+        else:
+            # Reset neuron states
+            for neuron_id, neuron in self.network.neurons.items():
+                neuron.S = 0.0
+                neuron.O = 0.0
+                neuron.t_last_fire = -np.inf
+                neuron.F_avg = 0.0
+                neuron.M_vector = np.zeros(neuron.params.num_neuromodulators)
+                neuron.r = neuron.params.r_base
+                neuron.b = neuron.params.b_base
+                neuron.t_ref = neuron.upper_t_ref_bound
+                neuron.propagation_queue.clear()
+                neuron.input_buffer.fill(0.0)
+                # Opt-in intracellular extensions own state beyond the scalar soma.
+                # Ordinary neurons have no hook and keep the existing reset path.
+                reset_extra = getattr(neuron, "reset_additional_state", None)
+                if reset_extra is not None:
+                    reset_extra()
 
         # Clear history
         self.history["ticks"].clear()
@@ -694,13 +919,19 @@ class NeuronNetwork:
                 "last_fire_tick": neuron.t_last_fire,
             }
 
+        engine = getattr(self, "_rust_engine", None)
+        traveling = (
+            engine.traveling_signals_count
+            if engine is not None
+            else (
+                sum(len(slot) for slot in self.presynaptic_wheel)
+                + sum(len(slot) for slot in self.retrograde_wheel)
+            )
+        )
         return {
             "current_tick": self.current_tick,
             "neurons": neuron_states,
-            "traveling_signals": (
-                sum(len(slot) for slot in self.presynaptic_wheel)
-                + sum(len(slot) for slot in self.retrograde_wheel)
-            ),
+            "traveling_signals": traveling,
             "network_stats": self.network.get_network_statistics(),
             "recent_activity": (
                 list(self.history["network_activity"])[-10:]

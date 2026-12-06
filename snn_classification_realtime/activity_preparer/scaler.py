@@ -2,7 +2,10 @@
 
 from typing import Any, Optional
 
+import numpy as np
 import torch
+
+from neuron._rust_bridge import get_rust_module
 
 
 class FeatureScaler:
@@ -107,6 +110,91 @@ class FeatureScaler:
             return sample / denom
 
         return sample
+
+    def fit_transform_pair(
+        self,
+        train_samples: list[torch.Tensor],
+        test_samples: list[torch.Tensor],
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        """Fit on `train_samples` and transform both splits (Rust-accelerated when eligible)."""
+        if self.method == "none":
+            self._fitted = True
+            return train_samples, test_samples
+
+        rust_mod = get_rust_module()
+        if (
+            rust_mod is not None
+            and train_samples
+            and all(ts.ndim == 2 and ts.numel() > 0 for ts in train_samples)
+            and all(ts.ndim == 2 for ts in test_samples)
+        ):
+            dim = int(train_samples[0].shape[1])
+            if all(int(ts.shape[1]) == dim for ts in train_samples) and all(
+                int(ts.shape[1]) == dim for ts in test_samples if ts.numel() > 0
+            ):
+                train_shapes = [(int(ts.shape[0]), int(ts.shape[1])) for ts in train_samples]
+                test_shapes = [(int(ts.shape[0]), int(ts.shape[1])) for ts in test_samples]
+                train_cat = torch.cat(train_samples, dim=0).contiguous().to(torch.float32)
+                if test_samples:
+                    non_empty_test = [ts for ts in test_samples if ts.numel() > 0]
+                    test_cat = (
+                        torch.cat(non_empty_test, dim=0).contiguous().to(torch.float32)
+                        if non_empty_test
+                        else torch.empty((0, dim), dtype=torch.float32)
+                    )
+                else:
+                    test_cat = torch.empty((0, dim), dtype=torch.float32)
+
+                tr_bytes, te_bytes, stat_a, stat_b = rust_mod.fit_transform_scaler(
+                    train_cat.numpy().tobytes(),
+                    test_cat.numpy().tobytes(),
+                    dim,
+                    self.method,
+                    float(self.eps),
+                )
+
+                if self.method == "standard":
+                    self._mean = torch.tensor(stat_a, dtype=torch.float32)
+                    self._std = torch.tensor(stat_b, dtype=torch.float32)
+                elif self.method == "minmax":
+                    self._min = torch.tensor(stat_a, dtype=torch.float32)
+                    self._max = torch.tensor(stat_b, dtype=torch.float32)
+                elif self.method == "maxabs":
+                    self._max_abs = torch.tensor(stat_a, dtype=torch.float32)
+                self._fitted = True
+
+                tr_flat = torch.from_numpy(
+                    np.frombuffer(tr_bytes, dtype=np.float32).reshape(-1, dim).copy()
+                )
+                te_flat = (
+                    torch.from_numpy(
+                        np.frombuffer(te_bytes, dtype=np.float32).reshape(-1, dim).copy()
+                    )
+                    if len(te_bytes) > 0
+                    else torch.empty((0, dim), dtype=torch.float32)
+                )
+
+                out_train: list[torch.Tensor] = []
+                cur = 0
+                for rows, _ in train_shapes:
+                    out_train.append(tr_flat[cur : cur + rows])
+                    cur += rows
+
+                out_test: list[torch.Tensor] = []
+                cur = 0
+                for rows, cols in test_shapes:
+                    if rows == 0:
+                        out_test.append(torch.empty((0, cols), dtype=torch.float32))
+                    else:
+                        out_test.append(te_flat[cur : cur + rows])
+                        cur += rows
+                return out_train, out_test
+
+        self.fit(train_samples)
+        return (
+            [self.transform(ts) for ts in train_samples],
+            [self.transform(ts) for ts in test_samples],
+        )
 
     def state_dict(self) -> dict[str, Any]:
         state: dict[str, Any] = {"method": self.method, "eps": self.eps}

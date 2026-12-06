@@ -38,7 +38,12 @@ from typing import Dict, Any, List
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
-    from snn_classification_realtime.build_activity_dataset import HDF5TensorRecorder
+    from neuron._rust_bridge import get_rust_module
+    from snn_classification_realtime.activity_dataset_builder.datasets import (
+        CompactActivityRecorder,
+        HDF5TensorRecorder,
+        LazyActivityDataset,
+    )
 except ImportError as e:
     print(f"Error importing required modules: {e}")
     print("Make sure you're running from the neuron-model directory")
@@ -124,8 +129,14 @@ def group_records_by_image(
     return buckets
 
 
-def convert_json_to_hdf5(json_path: str, output_dir: str, force: bool = False) -> str:
-    """Convert JSON dataset to HDF5 format."""
+def convert_json_to_hdf5(
+    json_path: str,
+    output_dir: str,
+    force: bool = False,
+    storage_format: str | None = None,
+    storage_dtype: str = "float32",
+) -> str:
+    """Convert JSON dataset to PACT (default when Rust available) or HDF5 format."""
     # Load JSON data
     records = load_json_dataset(json_path)
 
@@ -159,8 +170,16 @@ def convert_json_to_hdf5(json_path: str, output_dir: str, force: bool = False) -
     image_buckets = group_records_by_image(records)
     print(f"Found {len(image_buckets)} unique images")
 
-    # Create HDF5 recorder
-    recorder = HDF5TensorRecorder(output_dataset_dir, mock_network)
+    use_pact = (
+        storage_format == "pact"
+        or (storage_format is None and get_rust_module() is not None)
+    )
+    if use_pact:
+        recorder = CompactActivityRecorder(
+            output_dataset_dir, mock_network, storage_dtype=storage_dtype
+        )
+    else:
+        recorder = HDF5TensorRecorder(output_dataset_dir, mock_network)
 
     # Process each image
     sample_idx = 0
@@ -250,18 +269,80 @@ def convert_json_to_hdf5(json_path: str, output_dir: str, force: bool = False) -
     return output_dataset_dir
 
 
+def convert_h5_to_pact(
+    h5_input: str,
+    output_dir: str | None = None,
+    force: bool = False,
+    storage_dtype: str = "float32",
+) -> str:
+    """Convert an existing HDF5 activity dataset directory or file to `.pact`."""
+    import numpy as np
+
+    ds = LazyActivityDataset(h5_input)
+    if ds.is_pact:
+        ds.close()
+        return h5_input
+    out_dir = output_dir or ds.data_dir
+    out_pact = os.path.join(out_dir, "activity_dataset.pact")
+    if os.path.exists(out_pact) and not force:
+        ds.close()
+        print(f"Output PACT already exists: {out_pact} (use --force to overwrite)")
+        return out_dir
+
+    mock_net = MockNetwork(ds.neuron_ids)
+    # Preserve layer structure if available
+    if ds.layer_structure and sum(ds.layer_structure) == len(ds.neuron_ids):
+        cursor = 0
+        for l_idx, count in enumerate(ds.layer_structure):
+            for uid in ds.neuron_ids[cursor : cursor + int(count)]:
+                mock_net.neurons[uid].metadata = {"layer": l_idx}
+            cursor += int(count)
+
+    recorder = CompactActivityRecorder(
+        out_dir, mock_net, ablation_name=ds.ablation, storage_dtype=storage_dtype
+    )
+    try:
+        for i in range(len(ds)):
+            s = ds[i]
+            u_np = s["u"].numpy() if hasattr(s["u"], "numpy") else np.asarray(s["u"])
+            tr_np = s["t_ref"].numpy() if hasattr(s["t_ref"], "numpy") else np.asarray(s["t_ref"])
+            fr_np = s["fr"].numpy() if hasattr(s["fr"], "numpy") else np.asarray(s["fr"])
+            sp_np = s["spikes"].numpy() if hasattr(s["spikes"], "numpy") else np.asarray(s["spikes"])
+            recorder.save_sample_from_buffers(
+                i, int(s["label"]), u_np, tr_np, fr_np, sp_np.reshape(-1)
+            )
+    finally:
+        recorder.close()
+        ds.close()
+    return out_dir
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Convert old JSON activity datasets to new HDF5 format"
+        description="Convert JSON or HDF5 activity datasets to PACT/HDF5 format"
     )
     parser.add_argument(
-        "json_file", type=str, help="Path to the input JSON activity dataset file"
+        "json_file", type=str, help="Path to input JSON file, HDF5 file, or dataset directory"
     )
     parser.add_argument(
         "--output-dir",
         type=str,
         default="activity_datasets",
         help="Output directory for converted datasets (default: activity_datasets/)",
+    )
+    parser.add_argument(
+        "--format",
+        type=str,
+        default=None,
+        choices=["pact", "hdf5"],
+        help="Target storage format (default: pact when Rust is available, else hdf5)",
+    )
+    parser.add_argument(
+        "--storage-dtype",
+        type=str,
+        default="float32",
+        choices=["float32", "float16"],
+        help="Numeric precision for PACT storage (default: float32 lossless)",
     )
     parser.add_argument(
         "--force",
@@ -273,8 +354,26 @@ def main():
 
     # Validate input file
     if not os.path.exists(args.json_file):
-        print(f"Error: Input file does not exist: {args.json_file}")
+        print(f"Error: Input path does not exist: {args.json_file}")
         sys.exit(1)
+
+    if os.path.isdir(args.json_file) or args.json_file.lower().endswith(".h5"):
+        try:
+            target_dir = args.output_dir if args.output_dir != "activity_datasets" else None
+            out = convert_h5_to_pact(
+                args.json_file,
+                output_dir=target_dir,
+                force=args.force,
+                storage_dtype=args.storage_dtype,
+            )
+            print(f"\n✅ Converted HDF5 dataset to PACT in: {out}")
+        except Exception as e:
+            print(f"\n❌ Conversion failed: {e}")
+            import traceback
+
+            traceback.print_exc()
+            sys.exit(1)
+        return
 
     if not args.json_file.lower().endswith(".json"):
         print(f"Warning: Input file does not have .json extension: {args.json_file}")
@@ -283,7 +382,13 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
 
     try:
-        output_path = convert_json_to_hdf5(args.json_file, args.output_dir, args.force)
+        output_path = convert_json_to_hdf5(
+            args.json_file,
+            args.output_dir,
+            args.force,
+            storage_format=args.format,
+            storage_dtype=args.storage_dtype,
+        )
         print("\n✅ Conversion completed successfully!")
         print(f"Output: {output_path}")
         print(f"You can now use this dataset with: --input-file {output_path}")

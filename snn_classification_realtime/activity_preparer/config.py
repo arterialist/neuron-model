@@ -18,6 +18,7 @@ class PrepareConfig:
     max_samples: int | None
     legacy_json: bool
     silent: bool = False
+    output_format: str = "auto"
 
     @property
     def structured_output_dir(self) -> str:

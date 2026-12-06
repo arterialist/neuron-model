@@ -6,7 +6,9 @@ from typing import Any, Iterable, Iterator, Optional
 
 from tqdm import tqdm
 
-from snn_classification_realtime.build_activity_dataset import LazyActivityDataset
+from snn_classification_realtime.activity_dataset_builder.datasets import (
+    LazyActivityDataset,
+)
 
 
 def load_dataset(

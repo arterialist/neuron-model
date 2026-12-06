@@ -217,6 +217,22 @@ class NetworkConfig:
         return NetworkConfig._build_network_from_config(config, neuron_class=neuron_class)
 
     @staticmethod
+    def load_rust_engine(
+        filepath: Union[str, Path],
+        ablation: Optional[str] = None,
+    ) -> Any:
+        """Load a `RustNetworkEngine` directly from a network JSON file via Rust serde_json."""
+        try:
+            from ._rust_bridge import get_rust_module
+        except ImportError:
+            from neuron._rust_bridge import get_rust_module
+
+        mod = get_rust_module()
+        if mod is None:
+            return None
+        return mod.RustNetworkEngine.from_json(str(filepath), ablation)
+
+    @staticmethod
     def _build_network_from_config(
         config: Dict[str, Any],
         neuron_class: Optional[type] = None,

@@ -190,6 +190,20 @@ def main() -> None:
             "dataset that has no manifest and no build_shuffle_seed in HDF5."
         ),
     )
+    parser.add_argument(
+        "--storage-format",
+        type=str,
+        default=None,
+        choices=["pact", "hdf5"],
+        help="Activity recording container format (default: pact when Rust extension is available, else hdf5).",
+    )
+    parser.add_argument(
+        "--storage-dtype",
+        type=str,
+        default="float32",
+        choices=["float32", "float16"],
+        help="Numeric storage precision in .pact containers (default: float32 lossless).",
+    )
     args = parser.parse_args()
 
     from snn_classification_realtime.activity_dataset_builder.network_utils import (
@@ -244,6 +258,8 @@ def main() -> None:
         "silent": args.silent,
         "resume_dir": args.reuse,
         "shuffle_seed": args.shuffle_seed,
+        "storage_format": args.storage_format,
+        "storage_dtype": args.storage_dtype,
     }
     run_build(config=config)
 

@@ -45,6 +45,12 @@ pipeline/activity_recording/
 cifar_ceiling/
 foveation_results/
 recovered_versions/
+rust/target/
+neuron/_paula_rust*.so
+neuron/_paula_rust*.pyd
+neuron/_paula_rust*.dylib
+*.pact
+*.pdat
 
 # Selected historical experiment source. Generated records and network dumps stay local.
 !/cifar_ceiling/

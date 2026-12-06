@@ -9,7 +9,10 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from snn_classification_realtime.build_activity_dataset import LazyActivityDataset
+from neuron._rust_bridge import get_rust_module
+from snn_classification_realtime.activity_dataset_builder.datasets import (
+    LazyActivityDataset,
+)
 
 from snn_classification_realtime.activity_preparer.config import PrepareConfig
 from snn_classification_realtime.activity_preparer.loaders import (
@@ -101,6 +104,7 @@ def run_prepare(config: PrepareConfig) -> None:
             hdf5_dataset,
             config.feature_types,
             max_samples=config.max_samples,
+            max_ticks=config.max_ticks,
         )
     else:
         records, total_records = load_dataset(
@@ -160,24 +164,45 @@ def run_prepare(config: PrepareConfig) -> None:
         if not silent:
             print(f"Fitting '{config.scaler}' scaler on training data...")
         scaler = FeatureScaler(config.scaler, eps=config.scale_eps)
-        scaler.fit(train_data)
-        if not silent:
-            print("Transforming datasets with fitted scaler...")
-        train_data = [scaler.transform(ts) for ts in train_data]
-        test_data = [scaler.transform(ts) for ts in test_data]
+        train_data, test_data = scaler.fit_transform_pair(train_data, test_data)
         scaler_path = os.path.join(config.structured_output_dir, "scaler.pt")
         torch.save(scaler.state_dict(), scaler_path)
 
     out_dir = config.structured_output_dir
-    for name, obj in [
-        ("train_data", train_data),
-        ("train_labels", train_labels),
-        ("test_data", test_data),
-        ("test_labels", test_labels),
-    ]:
-        path = os.path.join(out_dir, f"{name}.pt.gz")
-        with gzip.open(path, "wb") as f:
-            torch.save(obj, f)  # type: ignore[arg-type]
+    rust_mod = get_rust_module()
+    use_pdat = (
+        rust_mod is not None
+        and getattr(config, "output_format", "auto") != "pt.gz"
+    )
+    if use_pdat:
+        for name, data_list in [("train_data", train_data), ("test_data", test_data)]:
+            shapes = [(int(t.shape[0]), int(t.shape[1])) for t in data_list]
+            flat = (
+                torch.cat([t.contiguous().to(torch.float32) for t in data_list], dim=0)
+                if data_list
+                else torch.empty((0, 0), dtype=torch.float32)
+            )
+            rust_mod.save_pdat_f32_list(
+                os.path.join(out_dir, f"{name}.pdat"),
+                flat.numpy().tobytes(),
+                shapes,
+            )
+        for name, lbl_t in [("train_labels", train_labels), ("test_labels", test_labels)]:
+            arr = lbl_t.detach().cpu().to(torch.int64).contiguous().numpy()
+            rust_mod.save_pdat_i64(
+                os.path.join(out_dir, f"{name}.pdat"),
+                arr.tobytes(),
+            )
+    else:
+        for name, obj in [
+            ("train_data", train_data),
+            ("train_labels", train_labels),
+            ("test_data", test_data),
+            ("test_labels", test_labels),
+        ]:
+            path = os.path.join(out_dir, f"{name}.pt.gz")
+            with gzip.open(path, "wb") as f:
+                torch.save(obj, f)  # type: ignore[arg-type]
 
     sample_dim = int(train_data[0].shape[1]) if train_data else 0
     metadata: dict[str, Any] = {

@@ -108,7 +108,8 @@ class HDF5TensorRecorder:
             dtype=np.float32,
             chunks=chunk_shape_u,
             compression="gzip",
-            compression_opts=6,
+            compression_opts=4,
+            shuffle=True,
         )
 
         self.t_ref_dataset = self.h5_file.create_dataset(
@@ -118,7 +119,8 @@ class HDF5TensorRecorder:
             dtype=np.float32,
             chunks=chunk_shape_u,
             compression="gzip",
-            compression_opts=6,
+            compression_opts=4,
+            shuffle=True,
         )
 
         self.fr_dataset = self.h5_file.create_dataset(
@@ -128,7 +130,8 @@ class HDF5TensorRecorder:
             dtype=np.float32,
             chunks=chunk_shape_u,
             compression="gzip",
-            compression_opts=6,
+            compression_opts=4,
+            shuffle=True,
         )
 
         # Sparse spikes: variable-length per sample
@@ -363,8 +366,36 @@ class LazyActivityDataset:
 
         data_path = os.fspath(data_dir)
         self.data_dir = (
-            os.path.dirname(data_path) if data_path.endswith(".h5") else data_path
+            os.path.dirname(data_path)
+            if data_path.endswith((".h5", ".pact"))
+            else data_path
         )
+        self.is_pact = False
+        self.pact_path: Optional[str] = None
+        self._pact_reader = None
+        self.h5_file = None
+
+        pact_path = (
+            data_path
+            if data_path.endswith(".pact")
+            else os.path.join(data_path, "activity_dataset.pact")
+        )
+        if not data_path.endswith(".h5") and os.path.exists(pact_path):
+            from neuron._rust_bridge import get_rust_module
+
+            rust_mod = get_rust_module()
+            if rust_mod is not None:
+                self._pact_reader = rust_mod.PactReader.open(pact_path)
+                self.is_pact = True
+                self.pact_path = pact_path
+                self.num_samples = int(self._pact_reader.num_samples)
+                neuron_id_strings = list(self._pact_reader.neuron_ids)
+                try:
+                    self.neuron_ids = [int(s) for s in neuron_id_strings]
+                except ValueError:
+                    self.neuron_ids = neuron_id_strings
+                self.layer_structure = list(self._pact_reader.layer_structure)
+                return
 
         # Load HDF5 file
         h5_path = (
@@ -431,6 +462,33 @@ class LazyActivityDataset:
         Returns:
             Dictionary with u, t_ref, fr, spikes, label, neuron_ids
         """
+        if getattr(self, "is_pact", False) and self._pact_reader is not None:
+            u_b, tr_b, fr_b, sp_b, label = self._pact_reader.read_sample(int(idx))
+            ticks = int(self._pact_reader.ticks)
+            n_neurons = int(self._pact_reader.num_neurons)
+            u = np.frombuffer(u_b, dtype=np.float32).reshape(ticks, n_neurons).copy()
+            t_ref = np.frombuffer(tr_b, dtype=np.float32).reshape(ticks, n_neurons).copy()
+            fr = np.frombuffer(fr_b, dtype=np.float32).reshape(ticks, n_neurons).copy()
+            spikes = (
+                np.frombuffer(sp_b, dtype=np.int32).reshape(-1, 2).copy()
+                if len(sp_b) > 0
+                else np.zeros((0, 2), dtype=np.int32)
+            )
+            result: Dict[str, Any] = {
+                "u": u,
+                "t_ref": t_ref,
+                "fr": fr,
+                "spikes": spikes,
+                "label": int(label),
+                "neuron_ids": self.neuron_ids,
+            }
+            if torch is not None:
+                result["u"] = torch.from_numpy(result["u"])
+                result["t_ref"] = torch.from_numpy(result["t_ref"])
+                result["fr"] = torch.from_numpy(result["fr"])
+                result["spikes"] = torch.from_numpy(result["spikes"])
+            return result
+
         # Load from HDF5 file
         u = self.h5_file["u"][idx]  # Shape: [ticks, neurons]
         t_ref = self.h5_file["t_ref"][idx]
@@ -464,7 +522,10 @@ class LazyActivityDataset:
         return result
 
     def close(self) -> None:
-        """Close HDF5 file"""
+        """Close underlying file handle."""
+        if getattr(self, "_pact_reader", None) is not None:
+            self._pact_reader.close()
+            self._pact_reader = None
         if hasattr(self, "h5_file") and self.h5_file:
             self.h5_file.close()
             self.h5_file = None
@@ -481,11 +542,13 @@ def is_binary_dataset(path: str) -> bool:
         path: Path to dataset file or directory
 
     Returns:
-        True if binary format (HDF5), False otherwise
+        True if binary format (.pact or .h5), False otherwise
     """
     if os.path.isdir(path):
-        return os.path.exists(os.path.join(path, "activity_dataset.h5"))
-    return path.endswith(".h5")
+        return os.path.exists(os.path.join(path, "activity_dataset.pact")) or os.path.exists(
+            os.path.join(path, "activity_dataset.h5")
+        )
+    return path.endswith((".h5", ".pact"))
 
 
 def load_activity_dataset(

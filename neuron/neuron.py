@@ -40,21 +40,159 @@ def setup_neuron_logger(level: str = "INFO") -> None:
     )
 
 
-@dataclass
 class PostsynapticInputVector:
     """Represents the u_i vector for a postsynaptic point."""
 
-    info: float = field(default_factory=lambda: np.random.uniform(0.5, 1.5))
-    plast: float = field(default_factory=lambda: np.random.uniform(0.5, 1.5))
-    adapt: np.ndarray = field(default_factory=lambda: np.zeros(2))
+    __slots__ = ["_info", "_plast", "_adapt", "_rust_ref", "_adapt_cache"]
+
+    def __init__(
+        self,
+        info: float | None = None,
+        plast: float | None = None,
+        adapt: np.ndarray | None = None,
+    ):
+        self._info: float = float(np.random.uniform(0.5, 1.5)) if info is None else info
+        self._plast: float = float(np.random.uniform(0.5, 1.5)) if plast is None else plast
+        self._adapt: np.ndarray = np.zeros(2) if adapt is None else adapt
+        self._rust_ref = None
+        self._adapt_cache = None
+
+    @property
+    def info(self) -> float:
+        ref = self._rust_ref
+        if ref is not None:
+            return ref[0].get_ui_info(ref[1], ref[2])
+        return self._info
+
+    @info.setter
+    def info(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_ui_info(ref[1], ref[2], float(value))
+        else:
+            self._info = value
+
+    @property
+    def plast(self) -> float:
+        ref = self._rust_ref
+        if ref is not None:
+            return ref[0].get_ui_plast(ref[1], ref[2])
+        return self._plast
+
+    @plast.setter
+    def plast(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_ui_plast(ref[1], ref[2], float(value))
+        else:
+            self._plast = value
+
+    @property
+    def adapt(self) -> np.ndarray:
+        ref = self._rust_ref
+        if ref is not None:
+            if self._adapt_cache is None:
+                self._adapt_cache = np.array(
+                    ref[0].get_ui_adapt(ref[1], ref[2]), dtype=np.float64
+                )
+                ref[3].append(("ui_adapt", self))
+            return self._adapt_cache
+        return self._adapt
+
+    @adapt.setter
+    def adapt(self, value: np.ndarray) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            ref[0].set_ui_adapt(ref[1], ref[2], [float(x) for x in arr])
+            self._adapt_cache = None
+        else:
+            self._adapt = value
+
+    def __getstate__(self):
+        return {
+            "_info": self.info,
+            "_plast": self.plast,
+            "_adapt": self.adapt.copy() if isinstance(self.adapt, np.ndarray) else self.adapt,
+        }
+
+    def __setstate__(self, state):
+        self._info = state["_info"]
+        self._plast = state["_plast"]
+        self._adapt = state["_adapt"]
+        self._rust_ref = None
+        self._adapt_cache = None
+
+    def __repr__(self) -> str:
+        return f"PostsynapticInputVector(info={self.info!r}, plast={self.plast!r}, adapt={self.adapt!r})"
 
 
-@dataclass
 class PresynapticOutputVector:
     """Represents the u_o vector for a presynaptic point."""
 
-    info: float = field(default_factory=lambda: np.random.uniform(0.5, 1.5))
-    mod: np.ndarray = field(default_factory=lambda: np.zeros(2))
+    __slots__ = ["_info", "_mod", "_rust_ref", "_mod_cache"]
+
+    def __init__(
+        self,
+        info: float | None = None,
+        mod: np.ndarray | None = None,
+    ):
+        self._info: float = float(np.random.uniform(0.5, 1.5)) if info is None else info
+        self._mod: np.ndarray = np.zeros(2) if mod is None else mod
+        self._rust_ref = None
+        self._mod_cache = None
+
+    @property
+    def info(self) -> float:
+        ref = self._rust_ref
+        if ref is not None:
+            return ref[0].get_uo_info(ref[1], ref[2])
+        return self._info
+
+    @info.setter
+    def info(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_uo_info(ref[1], ref[2], float(value))
+        else:
+            self._info = value
+
+    @property
+    def mod(self) -> np.ndarray:
+        ref = self._rust_ref
+        if ref is not None:
+            if self._mod_cache is None:
+                self._mod_cache = np.array(
+                    ref[0].get_uo_mod(ref[1], ref[2]), dtype=np.float64
+                )
+                ref[3].append(("uo_mod", self))
+            return self._mod_cache
+        return self._mod
+
+    @mod.setter
+    def mod(self, value: np.ndarray) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            ref[0].set_uo_mod(ref[1], ref[2], [float(x) for x in arr])
+            self._mod_cache = None
+        else:
+            self._mod = value
+
+    def __getstate__(self):
+        return {
+            "_info": self.info,
+            "_mod": self.mod.copy() if isinstance(self.mod, np.ndarray) else self.mod,
+        }
+
+    def __setstate__(self, state):
+        self._info = state["_info"]
+        self._mod = state["_mod"]
+        self._rust_ref = None
+        self._mod_cache = None
+
+    def __repr__(self) -> str:
+        return f"PresynapticOutputVector(info={self.info!r}, mod={self.mod!r})"
 
 
 @dataclass
@@ -95,23 +233,73 @@ NeuronEvent = Union[
 ]
 
 
-@dataclass
 class PostsynapticPoint:
     """Represents a postsynaptic point (P'_in) on the neuron's graph."""
 
-    u_i: PostsynapticInputVector
-    potential: float = field(default=0.0)
+    __slots__ = ["u_i", "_potential", "_rust_ref"]
+
+    def __init__(self, u_i: PostsynapticInputVector, potential: float = 0.0):
+        self.u_i = u_i
+        self._potential = potential
+        self._rust_ref = None
+
+    @property
+    def potential(self) -> float:
+        ref = self._rust_ref
+        if ref is not None:
+            return ref[0].get_syn_potential(ref[1], ref[2])
+        return self._potential
+
+    @potential.setter
+    def potential(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_syn_potential(ref[1], ref[2], float(value))
+        else:
+            self._potential = value
+
+    def __getstate__(self):
+        return {"u_i": self.u_i, "_potential": self.potential}
+
+    def __setstate__(self, state):
+        self.u_i = state["u_i"]
+        self._potential = state["_potential"]
+        self._rust_ref = None
 
 
 class PresynapticPoint:
-    __slots__ = ["u_o", "u_i_retro"]
+    __slots__ = ["u_o", "_u_i_retro", "_rust_ref"]
     """Represents a presynaptic point (P'_out) on the neuron's graph."""
 
     def __init__(self, u_o: PresynapticOutputVector, u_i_retro: float | None = None):
         self.u_o = u_o
-        self.u_i_retro = (
+        self._u_i_retro = (
             u_i_retro if u_i_retro is not None else np.random.uniform(0.5, 1.5)
         )
+        self._rust_ref = None
+
+    @property
+    def u_i_retro(self) -> float:
+        ref = self._rust_ref
+        if ref is not None:
+            return ref[0].get_ui_retro(ref[1], ref[2])
+        return self._u_i_retro
+
+    @u_i_retro.setter
+    def u_i_retro(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_ui_retro(ref[1], ref[2], float(value))
+        else:
+            self._u_i_retro = value
+
+    def __getstate__(self):
+        return {"u_o": self.u_o, "_u_i_retro": self.u_i_retro}
+
+    def __setstate__(self, state):
+        self.u_o = state["u_o"]
+        self._u_i_retro = state["_u_i_retro"]
+        self._rust_ref = None
 
     def process_retrograde_signal(
         self, error_vector: np.ndarray, eta_retro: float
@@ -291,17 +479,19 @@ class Neuron:
         "distances",
         "input_buffer",
         "synapse_sources",
-        "S",
-        "O",
-        "t_last_fire",
-        "F_avg",
-        "M_vector",
-        "r",
-        "b",
+        "_S",
+        "_O",
+        "_t_last_fire",
+        "_F_avg",
+        "_M_vector",
+        "_r",
+        "_b",
         "upper_t_ref_bound",
         "lower_t_ref_bound",
-        "t_ref",
+        "_t_ref",
         "propagation_queue",
+        "_rust_ref",
+        "_m_vec_cache",
     ]
     """
     Represents the entire Consolidated Formal Neuron Model, including its state,
@@ -320,6 +510,8 @@ class Neuron:
         if not (0 <= neuron_id < 2**36):
             raise ValueError(f"Neuron ID {neuron_id} must be in range [0, {2**36 - 1}]")
 
+        self._rust_ref = None
+        self._m_vec_cache = None
         self._ablation = set(ablation.split(",")) if ablation else set()
         self.id = neuron_id
         setup_neuron_logger(log_level)
@@ -358,20 +550,20 @@ class Neuron:
         # --- Section 4: System State Variables and Parameters ---
 
         # Tick-Dependent State Variables
-        self.S: float = 0.0  # Internal potential at the axon hillock H
-        self.O: float = 0.0  # Output signal from H (1 on spike, 0 otherwise)
-        self.t_last_fire: float = -np.inf
-        self.F_avg: float = 0.0  # Long-term average firing rate (EMA)
-        self.M_vector: np.ndarray = np.zeros(
+        self._S: float = 0.0  # Internal potential at the axon hillock H
+        self._O: float = 0.0  # Output signal from H (1 on spike, 0 otherwise)
+        self._t_last_fire: float = -np.inf
+        self._F_avg: float = 0.0  # Long-term average firing rate (EMA)
+        self._M_vector: np.ndarray = np.zeros(
             self.params.num_neuromodulators
         )  # neuromodulatory state vector (EMA)
-        self.r: float = self.params.r_base  # primary threshold (excitability)
-        self.b: float = self.params.b_base  # post-cooldown threshold (metaplasticity)
+        self._r: float = self.params.r_base  # primary threshold (excitability)
+        self._b: float = self.params.b_base  # post-cooldown threshold (metaplasticity)
 
         # Calculate initial t_ref based on bounds
         self.upper_t_ref_bound: float = self.params.c * self.params.num_inputs
         self.lower_t_ref_bound: float = 2 * self.params.c
-        self.t_ref: float = self.upper_t_ref_bound
+        self._t_ref: float = self.upper_t_ref_bound
 
         # Internal signal propagation queue (min-heap): (arrival_tick, target_node, V_local, source_synapse_id)
         self.propagation_queue: List[Tuple[int, str, float, int]] = []
@@ -390,6 +582,203 @@ class Neuron:
                 self.logger.info(
                     f"Neuron {neuron_id} initialized with metadata: {self.metadata}"
                 )
+
+    @property
+    def S(self) -> float:
+        ref = self._rust_ref
+        return ref[0].get_s(ref[1]) if ref is not None else self._S
+
+    @S.setter
+    def S(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_s(ref[1], float(value))
+        else:
+            self._S = value
+
+    @property
+    def O(self) -> float:
+        ref = self._rust_ref
+        return ref[0].get_o(ref[1]) if ref is not None else self._O
+
+    @O.setter
+    def O(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_o(ref[1], float(value))
+        else:
+            self._O = value
+
+    @property
+    def t_last_fire(self) -> float:
+        ref = self._rust_ref
+        return ref[0].get_t_last_fire(ref[1]) if ref is not None else self._t_last_fire
+
+    @t_last_fire.setter
+    def t_last_fire(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_t_last_fire(ref[1], float(value))
+        else:
+            self._t_last_fire = value
+
+    @property
+    def F_avg(self) -> float:
+        ref = self._rust_ref
+        return ref[0].get_f_avg(ref[1]) if ref is not None else self._F_avg
+
+    @F_avg.setter
+    def F_avg(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_f_avg(ref[1], float(value))
+        else:
+            self._F_avg = value
+
+    @property
+    def r(self) -> float:
+        ref = self._rust_ref
+        return ref[0].get_r(ref[1]) if ref is not None else self._r
+
+    @r.setter
+    def r(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_r(ref[1], float(value))
+        else:
+            self._r = value
+
+    @property
+    def b(self) -> float:
+        ref = self._rust_ref
+        return ref[0].get_b(ref[1]) if ref is not None else self._b
+
+    @b.setter
+    def b(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_b(ref[1], float(value))
+        else:
+            self._b = value
+
+    @property
+    def t_ref(self) -> float:
+        ref = self._rust_ref
+        return ref[0].get_t_ref(ref[1]) if ref is not None else self._t_ref
+
+    @t_ref.setter
+    def t_ref(self, value: float) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            ref[0].set_t_ref(ref[1], float(value))
+        else:
+            self._t_ref = value
+
+    @property
+    def M_vector(self) -> np.ndarray:
+        ref = self._rust_ref
+        if ref is not None:
+            if self._m_vec_cache is None:
+                self._m_vec_cache = np.array(ref[0].get_m_vec(ref[1]), dtype=np.float64)
+                ref[2].append(("neuron_m", self))
+            return self._m_vec_cache
+        return self._M_vector
+
+    @M_vector.setter
+    def M_vector(self, value: np.ndarray) -> None:
+        ref = self._rust_ref
+        if ref is not None:
+            arr = np.asarray(value, dtype=np.float64)
+            ref[0].set_m_vec(ref[1], [float(x) for x in arr])
+            self._m_vec_cache = None
+        else:
+            self._M_vector = value
+
+    def _bind_rust(self, engine: Any, idx: int, dirty_tracker: list) -> None:
+        self._rust_ref = (engine, idx, dirty_tracker)
+        self._m_vec_cache = None
+        for sid, pp in self.postsynaptic_points.items():
+            sid_i = int(sid)
+            pp._rust_ref = (engine, idx, sid_i)
+            pp.u_i._rust_ref = (engine, idx, sid_i, dirty_tracker)
+            pp.u_i._adapt_cache = None
+        for tid, tp in self.presynaptic_points.items():
+            tid_i = int(tid)
+            tp._rust_ref = (engine, idx, tid_i)
+            tp.u_o._rust_ref = (engine, idx, tid_i, dirty_tracker)
+            tp.u_o._mod_cache = None
+
+    def _unbind_rust(self, engine: Any, idx: int) -> None:
+        self._S = engine.get_s(idx)
+        self._O = engine.get_o(idx)
+        self._t_last_fire = engine.get_t_last_fire(idx)
+        self._F_avg = engine.get_f_avg(idx)
+        self._M_vector = np.array(engine.get_m_vec(idx), dtype=np.float64)
+        self._r = engine.get_r(idx)
+        self._b = engine.get_b(idx)
+        self._t_ref = engine.get_t_ref(idx)
+        self._rust_ref = None
+        self._m_vec_cache = None
+        for sid, pp in self.postsynaptic_points.items():
+            sid_i = int(sid)
+            pp._potential = engine.get_syn_potential(idx, sid_i)
+            pp._rust_ref = None
+            pp.u_i._info = engine.get_ui_info(idx, sid_i)
+            pp.u_i._plast = engine.get_ui_plast(idx, sid_i)
+            pp.u_i._adapt = np.array(engine.get_ui_adapt(idx, sid_i), dtype=np.float64)
+            pp.u_i._rust_ref = None
+            pp.u_i._adapt_cache = None
+        for tid, tp in self.presynaptic_points.items():
+            tid_i = int(tid)
+            tp._u_i_retro = engine.get_ui_retro(idx, tid_i)
+            tp._rust_ref = None
+            tp.u_o._info = engine.get_uo_info(idx, tid_i)
+            tp.u_o._mod = np.array(engine.get_uo_mod(idx, tid_i), dtype=np.float64)
+            tp.u_o._rust_ref = None
+            tp.u_o._mod_cache = None
+
+    def __getstate__(self):
+        state = {
+            "_ablation": self._ablation,
+            "id": self.id,
+            "logger": self.logger,
+            "logger_active": self.logger_active,
+            "_debug_ticks": self._debug_ticks,
+            "params": self.params,
+            "metadata": self.metadata,
+            "postsynaptic_points": self.postsynaptic_points,
+            "presynaptic_points": self.presynaptic_points,
+            "distances": self.distances,
+            "input_buffer": self.input_buffer,
+            "synapse_sources": self.synapse_sources,
+            "_S": self.S,
+            "_O": self.O,
+            "_t_last_fire": self.t_last_fire,
+            "_F_avg": self.F_avg,
+            "_M_vector": self.M_vector.copy() if isinstance(self.M_vector, np.ndarray) else self.M_vector,
+            "_r": self.r,
+            "_b": self.b,
+            "upper_t_ref_bound": self.upper_t_ref_bound,
+            "lower_t_ref_bound": self.lower_t_ref_bound,
+            "_t_ref": self.t_ref,
+            "propagation_queue": self.propagation_queue,
+        }
+        try:
+            d = object.__getattribute__(self, "__dict__")
+        except AttributeError:
+            d = None
+        if d is not None:
+            state["__dict__"] = d.copy()
+        return state
+
+    def __setstate__(self, state):
+        d = state.pop("__dict__", None)
+        for k, v in state.items():
+            setattr(self, k, v)
+        if d is not None:
+            object.__getattribute__(self, "__dict__").update(d)
+        self._rust_ref = None
+        self._m_vec_cache = None
 
     def add_synapse(self, synapse_id: int, distance_to_hillock: int) -> None:
         """Helper to build the neuron's structure."""
@@ -543,12 +932,13 @@ class Neuron:
                     )
 
         # EMA update rule for the neuromodulatory state vector M(t)
-        old_M_vector = self.M_vector.copy()
+        if self._debug_ticks:
+            old_M_vector = self.M_vector.copy()
         self.M_vector = (self.params.gamma * self.M_vector) + (
             (1 - self.params.gamma) * total_adapt_signal
         )
 
-        if not np.array_equal(old_M_vector, self.M_vector) and self._debug_ticks:
+        if self._debug_ticks and not np.array_equal(old_M_vector, self.M_vector):
             self.logger.debug(
                 f"Neuromodulatory state updated: {old_M_vector} -> {self.M_vector}"
             )

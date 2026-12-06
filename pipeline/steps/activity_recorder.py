@@ -522,17 +522,25 @@ def process_single_image_binary(
         color_normalization=color_normalization,
     )
 
-    # Initialize buffer for this sample
-    recorder.init_buffer(ticks_per_image)
+    if hasattr(network_sim, "run_ticks_record"):
+        u_buf, t_ref_buf, fr_buf, spike_arr = network_sim.run_ticks_record(
+            ticks_per_image, signals
+        )
+        recorder.save_sample_from_buffers(
+            sample_idx, label, u_buf, t_ref_buf, fr_buf, spike_arr
+        )
+    else:
+        # Initialize buffer for this sample
+        recorder.init_buffer(ticks_per_image)
 
-    # Run simulation and capture each tick
-    for tick in range(ticks_per_image):
-        nn_core.send_batch_signals(signals)
-        nn_core.do_tick()
-        recorder.capture_tick(tick, network_sim.network.neurons)
+        # Run simulation and capture each tick
+        for tick in range(ticks_per_image):
+            nn_core.send_batch_signals(signals)
+            nn_core.do_tick()
+            recorder.capture_tick(tick, network_sim.network.neurons)
 
-    # Save sample to HDF5
-    recorder.save_sample(sample_idx, label)
+        # Save sample to HDF5
+        recorder.save_sample(sample_idx, label)
 
     # Export network state if requested
     if export_network_states and states_dir:
@@ -639,6 +647,12 @@ def _process_image_worker(args: Tuple) -> Tuple:
         )
 
         if use_binary_format:
+            if hasattr(_worker_network, "run_ticks_record"):
+                u_buf, t_ref_buf, fr_buf, spike_arr = _worker_network.run_ticks_record(
+                    ticks_per_image, signals
+                )
+                return (sample_idx, label, u_buf, t_ref_buf, fr_buf, spike_arr, None)
+
             # Initialize buffers
             num_neurons = len(_worker_network.network.neurons)
             uuid_to_idx = {

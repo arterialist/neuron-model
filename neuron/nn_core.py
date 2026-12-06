@@ -258,6 +258,12 @@ class NNCore:
                 return None
 
             neuron = self.neural_net.network.neurons[neuron_id]
+            pq_len = len(neuron.propagation_queue)
+            engine = getattr(self.neural_net, "_rust_engine", None)
+            if engine is not None:
+                n_idx = getattr(neuron, "_rust_ref", None)
+                if n_idx is not None:
+                    pq_len = engine.get_hillock_pq_len(n_idx[1])
             detail = {
                 "id": neuron.id,
                 "paula_id": neuron.id,
@@ -273,7 +279,7 @@ class NNCore:
                 "t_ref": neuron.t_ref,
                 "t_last_fire": self._json_float_or_none(neuron.t_last_fire),
                 "M_vector": self._json_float_list(neuron.M_vector),
-                "pq_len": len(neuron.propagation_queue),
+                "pq_len": pq_len,
                 "metadata": getattr(neuron, "metadata", {}) or {},
                 "params": self._serialize_params_for_api(neuron.params),
                 "synapses": list(neuron.postsynaptic_points.keys()),
@@ -292,6 +298,11 @@ class NNCore:
                     or neuron_id not in self.neural_net.network.neurons
                 ):
                     return False
+
+                from ._rust_bridge import sync_and_detach_rust
+
+                if getattr(self.neural_net, "_rust_engine", None) is not None:
+                    sync_and_detach_rust(self.neural_net)
 
                 # Remove from neurons
                 del self.neural_net.network.neurons[neuron_id]
@@ -339,6 +350,11 @@ class NNCore:
                     or neuron_id not in self.neural_net.network.neurons
                 ):
                     return False
+
+                from ._rust_bridge import sync_and_detach_rust
+
+                if getattr(self.neural_net, "_rust_engine", None) is not None:
+                    sync_and_detach_rust(self.neural_net)
 
                 neuron = self.neural_net.network.neurons[neuron_id]
                 neuron.add_synapse(synapse_id, distance)
@@ -388,6 +404,11 @@ class NNCore:
                     or neuron_id not in self.neural_net.network.neurons
                 ):
                     return False
+
+                from ._rust_bridge import sync_and_detach_rust
+
+                if getattr(self.neural_net, "_rust_engine", None) is not None:
+                    sync_and_detach_rust(self.neural_net)
 
                 neuron = self.neural_net.network.neurons[neuron_id]
                 if (
@@ -446,11 +467,19 @@ class NNCore:
 
     def send_batch_signals(self, signals: List[Tuple[int, int, float]]) -> int:
         """Send batch of signals, return number of successful sends"""
-        success_count = 0
-        for neuron_id, synapse_id, strength in signals:
-            if self.send_signal(neuron_id, synapse_id, strength):
-                success_count += 1
-        return success_count
+        with self.lock:
+            if self.neural_net is None:
+                return 0
+            topo = self.neural_net.network
+            set_ext = topo.set_external_input
+            success_count = 0
+            for neuron_id, synapse_id, strength in signals:
+                try:
+                    set_ext((neuron_id, synapse_id), strength, None)
+                    success_count += 1
+                except Exception as e:
+                    print(f"Error sending signal: {e}")
+            return success_count
 
     def get_network_state(self) -> Dict[str, Any]:
         """Get comprehensive network state"""
@@ -477,6 +506,7 @@ class NNCore:
                 "traveling_signals": [],
             }
 
+            engine = getattr(self.neural_net, "_rust_engine", None)
             neurons_with_layer = 0
             total_neurons = 0
             for neuron_id, neuron in self.neural_net.network.neurons.items():
@@ -484,6 +514,12 @@ class NNCore:
                 metadata = getattr(neuron, "metadata", {})
                 if metadata and metadata.get("layer") is not None:
                     neurons_with_layer += 1
+
+                pq_len = len(neuron.propagation_queue)
+                if engine is not None:
+                    n_ref = getattr(neuron, "_rust_ref", None)
+                    if n_ref is not None:
+                        pq_len = engine.get_hillock_pq_len(n_ref[1])
 
                 network["neurons"][neuron_id] = {
                     "membrane_potential": neuron.S,
@@ -494,7 +530,7 @@ class NNCore:
                     "t_ref": neuron.t_ref,
                     "last_fire_tick": self._json_float_or_none(neuron.t_last_fire),
                     "M_vector": self._json_float_list(neuron.M_vector),
-                    "pq_len": len(neuron.propagation_queue),
+                    "pq_len": pq_len,
                     "params": self._serialize_params_for_api(neuron.params),
                     "synapses": list(neuron.postsynaptic_points.keys()),
                     "terminals": list(neuron.presynaptic_points.keys()),
@@ -509,60 +545,90 @@ class NNCore:
             }
 
             # Add detailed traveling signal information (from both event wheels)
-            for wheel_name, wheel in [
-                ("presynaptic", self.neural_net.presynaptic_wheel),
-                ("retrograde", self.neural_net.retrograde_wheel),
-            ]:
-                for slot_idx, slot_signals in enumerate(wheel):
-                    for signal in slot_signals:
-                        event = signal.event
-                        # Calculate travel time from current tick to arrival
-                        arrival_tick = signal.arrival_tick
-                        travel_time = max(
-                            0, arrival_tick - self.neural_net.current_tick
-                        )
-
-                        signal_info = {
-                            "event": event,  # Include the full event object
-                            "travel_time": travel_time,
-                            "start_tick": arrival_tick - travel_time,
-                            "arrival_tick": arrival_tick,
-                            "wheel_type": wheel_name,  # presynaptic or retrograde
-                        }
-
-                        # Extract event-specific information based on event type
-                        if isinstance(event, tuple) and len(event) == 3:
-                            # Tuple event: (source_neuron_id, source_terminal_id, info_value)
-                            source_neuron_id, source_terminal_id, info_value = event
-                            signal_info["source_neuron_id"] = source_neuron_id
-                            signal_info["source_terminal_id"] = source_terminal_id
-                            signal_info["info_value"] = info_value
-                            signal_info["target_neuron_id"] = (
-                                None  # Will be determined by connections
+            if engine is not None:
+                pre_evs, retro_evs = engine.get_traveling_events()
+                for src_id, term_id, info_val, arrival_tick in pre_evs:
+                    travel_time = max(0, arrival_tick - self.neural_net.current_tick)
+                    network["traveling_signals"].append({
+                        "event": (src_id, term_id, info_val),
+                        "travel_time": travel_time,
+                        "start_tick": arrival_tick - travel_time,
+                        "arrival_tick": arrival_tick,
+                        "wheel_type": "presynaptic",
+                        "source_neuron_id": src_id,
+                        "source_terminal_id": term_id,
+                        "info_value": info_val,
+                        "target_neuron_id": None,
+                        "target_synapse_id": None,
+                        "event_type": "TupleEvent",
+                    })
+                for tgt_id, term_id, err_info, em0, em1, arrival_tick in retro_evs:
+                    travel_time = max(0, arrival_tick - self.neural_net.current_tick)
+                    network["traveling_signals"].append({
+                        "travel_time": travel_time,
+                        "start_tick": arrival_tick - travel_time,
+                        "arrival_tick": arrival_tick,
+                        "wheel_type": "retrograde",
+                        "target_neuron_id": tgt_id,
+                        "target_terminal_id": term_id,
+                        "error_vector": [err_info, 0.0, em0, em1],
+                        "event_type": "RetrogradeSignalEvent",
+                    })
+            else:
+                for wheel_name, wheel in [
+                    ("presynaptic", self.neural_net.presynaptic_wheel),
+                    ("retrograde", self.neural_net.retrograde_wheel),
+                ]:
+                    for slot_idx, slot_signals in enumerate(wheel):
+                        for signal in slot_signals:
+                            event = signal.event
+                            # Calculate travel time from current tick to arrival
+                            arrival_tick = signal.arrival_tick
+                            travel_time = max(
+                                0, arrival_tick - self.neural_net.current_tick
                             )
-                            signal_info["target_synapse_id"] = None
-                        elif isinstance(event, PresynapticReleaseEvent):
-                            signal_info["source_neuron_id"] = event.source_neuron_id
-                            signal_info["source_terminal_id"] = event.source_terminal_id
-                            signal_info["signal_vector"] = event.signal_vector
-                            signal_info["target_neuron_id"] = (
-                                None  # Will be determined by connections
-                            )
-                            signal_info["target_synapse_id"] = None
-                        elif isinstance(event, RetrogradeSignalEvent):
-                            signal_info["source_neuron_id"] = event.source_neuron_id
-                            signal_info["source_synapse_id"] = event.source_synapse_id
-                            signal_info["target_neuron_id"] = event.target_neuron_id
-                            signal_info["target_terminal_id"] = event.target_terminal_id
-                            signal_info["error_vector"] = event.error_vector
 
-                        # Add event type for clarity
-                        if isinstance(event, tuple):
-                            signal_info["event_type"] = "TupleEvent"
-                        else:
-                            signal_info["event_type"] = type(event).__name__
+                            signal_info = {
+                                "event": event,  # Include the full event object
+                                "travel_time": travel_time,
+                                "start_tick": arrival_tick - travel_time,
+                                "arrival_tick": arrival_tick,
+                                "wheel_type": wheel_name,  # presynaptic or retrograde
+                            }
 
-                        network["traveling_signals"].append(signal_info)
+                            # Extract event-specific information based on event type
+                            if isinstance(event, tuple) and len(event) == 3:
+                                # Tuple event: (source_neuron_id, source_terminal_id, info_value)
+                                source_neuron_id, source_terminal_id, info_value = event
+                                signal_info["source_neuron_id"] = source_neuron_id
+                                signal_info["source_terminal_id"] = source_terminal_id
+                                signal_info["info_value"] = info_value
+                                signal_info["target_neuron_id"] = (
+                                    None  # Will be determined by connections
+                                )
+                                signal_info["target_synapse_id"] = None
+                            elif isinstance(event, PresynapticReleaseEvent):
+                                signal_info["source_neuron_id"] = event.source_neuron_id
+                                signal_info["source_terminal_id"] = event.source_terminal_id
+                                signal_info["signal_vector"] = event.signal_vector
+                                signal_info["target_neuron_id"] = (
+                                    None  # Will be determined by connections
+                                )
+                                signal_info["target_synapse_id"] = None
+                            elif isinstance(event, RetrogradeSignalEvent):
+                                signal_info["source_neuron_id"] = event.source_neuron_id
+                                signal_info["source_synapse_id"] = event.source_synapse_id
+                                signal_info["target_neuron_id"] = event.target_neuron_id
+                                signal_info["target_terminal_id"] = event.target_terminal_id
+                                signal_info["error_vector"] = event.error_vector
+
+                            # Add event type for clarity
+                            if isinstance(event, tuple):
+                                signal_info["event_type"] = "TupleEvent"
+                            else:
+                                signal_info["event_type"] = type(event).__name__
+
+                            network["traveling_signals"].append(signal_info)
 
             # Add density stats
             stats = self.neural_net.network.get_network_statistics()
@@ -1000,6 +1066,10 @@ class NNCore:
 
     def _refresh_runtime_topology(self) -> None:
         """Rebuild delivery references after editing an interactive topology."""
+        from ._rust_bridge import sync_and_detach_rust
+
+        if getattr(self.neural_net, "_rust_engine", None) is not None:
+            sync_and_detach_rust(self.neural_net)
         topology = self.neural_net.network
         topology.invalidate_external_input_cache()
         topology.optimize_runtime_connections()

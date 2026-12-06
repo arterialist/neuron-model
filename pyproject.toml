@@ -41,8 +41,12 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
-[tool.hatch.build.targets.wheel]
-packages = ["snn_classification_realtime"]
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+module-name = "neuron._paula_rust"
+python-packages = ["neuron", "snn_classification_realtime"]
+features = ["extension-module"]
+profile = "release"

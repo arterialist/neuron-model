@@ -22,9 +22,9 @@ This repository contains the implementation of **PAULA** (Predictive Adaptive Un
 
 ### Core Implementation
 
-- **Neuron model** (`neuron/`): Graph-based neurons with vector communication, adaptive plasticity, and temporal dynamics
+- **Neuron model** (`neuron/`, `rust/`): Graph-based neurons with vector communication, adaptive plasticity, and temporal dynamics, accelerated transparently by a Rust PyO3 extension (`rust/`, built as `neuron._paula_rust`; set `PAULA_DISABLE_RUST=1` to force the pure-Python engine)
 - **Network builder** (`build_network.py`, `snn_classification_realtime/network_builder_direct.py`): Build sparse conv + dense architectures from YAML configs
-- **Activity pipeline** (`snn_classification_realtime/`): Record network dynamics, train SNN readout classifiers, run real-time evaluation
+- **Activity pipeline** (`snn_classification_realtime/`): Record network dynamics into compact lossless `.pact` (or legacy `.h5`) datasets (`--storage-format`, `--storage-dtype`), extract/scale features into byte-shuffled `zstd` `.pdat` (or `.pt.gz`) tensors, train SNN readout classifiers, and run real-time evaluation
 
 ### Virtual Laboratory
 
@@ -60,11 +60,18 @@ git clone https://github.com/arterialist/neuron-model.git
 cd neuron-model
 
 # Install dependencies with uv (https://docs.astral.sh/uv/)
-# Core library + training/eval stack:
+# Builds the Rust core (`rust/`) automatically via maturin (requires Rust/Cargo):
 uv sync
 # Interactive CLI, web visualization, optional viz tooling, and debugger:
 uv sync --all-extras
 ```
+
+> **Note:** Set `PAULA_DISABLE_RUST=1` to bypass the Rust engine and fall back to pure Python (also automatic when custom Python `Neuron` subclasses such as `GradedNeuron` are used). Legacy `.h5`, `.pt.gz`, and `.pt` datasets remain fully readable alongside `.pact` and `.pdat` (convert existing HDF5 recordings with `python -m snn_classification_realtime.convert_activity_dataset`).
+
+### Rust Core Performance Highlights (Apple Silicon)
+
+- **Simulation (`run_tick` / `run_ticks_record`)**: **19–61×** faster per tick (`run_tick`) and **94–382×** faster in batch-recorded rollouts (`run_ticks_record`) across saved MNIST/CIFAR-10 topologies (`144–1521` neurons), **4.1–25.6×** faster JSON network loading, and **6.0×** end-to-end speedup on the 302-neuron *C. elegans* PAULA + graded-release connectome loop.
+- **Activity recording & preparation (`.pact` / `.pdat`)**: Up to **596×** faster multi-threaded simulation + recording (`simulate_batch_to_pact`), **4.4×** lossless `float32` compression vs raw `3×f32` (**12.1×** with `--storage-dtype float16`, vs `1.5–2.7×` for HDF5), and **12–13×** faster feature extraction/preparation with up to **29.9×** faster dataset loading.
 
 **Quick exploration:**
 
