@@ -558,6 +558,192 @@ def test_deep_hierarchical_and_crossmodal_alerm_substrates():
     h_after = csub.hallucinate_crossmodal(Xa[:4], Xv[:4], batch_size=4)
     assert h_after["a2v_mse"] < 0.80 * h_before["a2v_mse"], f"a2v before={h_before['a2v_mse']:.4f}, after={h_after['a2v_mse']:.4f}"
     assert h_after["v2a_mse"] < 0.75 * h_before["v2a_mse"], f"v2a before={h_before['v2a_mse']:.4f}, after={h_after['v2a_mse']:.4f}"
+
+
+def test_multibranch_nmda_dendrites_and_surprise_gating():
+    """Verify multi-branch NMDA plateau dendrites + Rust sparse drive + surprise-gated branch allocation."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    # Nonlinear XOR-like temporal channel-pair coincidence task where branch plateau helps
+    rng = np.random.default_rng(71)
+    T, C = 24, 12
+    X_list, y_list = [], []
+    for i in range(60):
+        x = (rng.random((T, C)) < 0.08).astype(np.float32) * 0.4
+        cls = i % 2
+        if cls == 0:
+            # Either (0,1) both fire at t=6 OR (4,5) both fire at t=6
+            if (i // 2) % 2 == 0:
+                x[5:8, 0] = 1.0
+                x[5:8, 1] = 1.0
+            else:
+                x[5:8, 4] = 1.0
+                x[5:8, 5] = 1.0
+        else:
+            # Mixed cross pairs (0,4) or (1,5)
+            if (i // 2) % 2 == 0:
+                x[5:8, 0] = 1.0
+                x[5:8, 4] = 1.0
+            else:
+                x[5:8, 1] = 1.0
+                x[5:8, 5] = 1.0
+        X_list.append(x)
+        y_list.append(cls)
+
+    X_np = np.stack(X_list, axis=0)
+    y_np = np.asarray(y_list, dtype=np.int64)
+    cfg = PAULASpikingConfig(
+        lambda_param=6.0,
+        r_base=0.25,
+        b_base=0.70,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        plastic_delays=True,
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=4,
+        dendritic_nonlin="nmda_plateau",
+        dendritic_decay=0.35,
+        dendritic_surprise_gating=True,
+        alpha_branch_consol=2.0,
+        beta_branch_consol=8.0,
+        eta_post=0.025,
+        eta_delay=0.05,
+        eta_ro=0.05,
+    )
+    net = PAULASpikingNetwork(C, [32], 2, cfg=cfg, learn_hidden=True, hid_init_scale=3.5, seed=71)
+    assert net.hidden_layers[0].u_i_info.shape == (C, 32 * 4)
+    assert net.hidden_layers[0].u_branch_plast.shape == (32, 4)
+
+    xt = torch.from_numpy(X_np)
+    yt = torch.from_numpy(y_np)
+    for _ in range(35):
+        net.train_step_online(xt, yt)
+
+    acc = float((net.predict_scores(X_np).argmax(axis=1) == y_np).mean() * 100.0)
+    ubp = net.hidden_layers[0].u_branch_plast
+    assert acc >= 80.0, f"Expected multi-branch NMDA PAULA >= 80% on pair-coincidence, got {acc:.2f}%"
+    assert float(ubp.max().item()) > 0.05 and torch.isfinite(ubp).all()
+
+
+def test_online_ei_decorrelator_and_drift_free_cil():
+    """Verify OnlineEIDecorrelator suppresses off-diagonal correlation (0% labels) and cil_drift_free shields Task 0."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import (
+        OnlineEIDecorrelator,
+        PAULASpikingConfig,
+        PAULASpikingNetwork,
+    )
+
+    rng = np.random.default_rng(37)
+    base = rng.normal(size=(200, 1)).astype(np.float32)
+    z_corr = torch.from_numpy(base @ np.ones((1, 12), dtype=np.float32) + 0.15 * rng.normal(size=(200, 12)).astype(np.float32))
+
+    dec = OnlineEIDecorrelator(12, eta=0.08, alpha=0.55)
+    y0 = dec.transform(z_corr, update=False)
+    c0 = (y0.T @ y0) / 200.0
+    off0 = float((c0 * dec.off_diag_mask).abs().mean().item())
+    for _ in range(60):
+        dec.transform(z_corr, update=True)
+    y1 = dec.transform(z_corr, update=False)
+    c1 = (y1.T @ y1) / 200.0
+    off1 = float((c1 * dec.off_diag_mask).abs().mean().item())
+    assert off1 < 0.4 * off0, f"OnlineEIDecorrelator did not reduce off-diag correlation: {off0:.4f} -> {off1:.4f}"
+
+    # Verify cil_drift_free on overlapping 4-task CIL
+    T, C = 24, 16
+    X_list, y_list = [], []
+    for cls in range(8):
+        for _ in range(18):
+            x = (rng.random((T, C)) < 0.14).astype(np.float32) * 0.6
+            x[4:7, cls % 4] = 1.0
+            x[12:15, (cls // 4) * 2 + 4] = 1.0
+            X_list.append(x)
+            y_list.append(cls)
+    X_all = np.stack(X_list, axis=0)
+    y_all = np.asarray(y_list, dtype=np.int64)
+
+    cfg = PAULASpikingConfig(
+        lambda_param=6.0,
+        r_base=0.25,
+        b_base=0.70,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        plastic_delays=True,
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_nonlin="nmda_plateau",
+        dendritic_surprise_gating=True,
+        dendritic_kwta_frac=0.20,
+        metaplastic_consolidation=True,
+        alpha_consol=2.5,
+        beta_consol=16.0,
+        cil_mode=True,
+        ro_norm_homeostasis=True,
+        cil_drift_free=True,
+        beta_col_shield=25.0,
+        online_ei_decorr=True,
+        eta_post=0.005,
+        eta_ro=0.05,
+        wd_ro=0.02,
+    )
+    net = PAULASpikingNetwork(C, [64], 8, cfg=cfg, learn_hidden=True, hid_init_scale=3.2, seed=37)
+    net.pretrain_predictive_unsupervised(X_all[:36], epochs=4, batch_size=12)
+    for task_id in range(4):
+        tm = (y_all >= 2 * task_id) & (y_all < 2 * (task_id + 1))
+        xt = torch.from_numpy(X_all[tm])
+        yt = torch.from_numpy(y_all[tm])
+        for _ in range(20):
+            net.train_step_online(xt, yt)
+    preds = net.predict_scores(X_all).argmax(axis=1)
+    acc = float((preds == y_all).mean() * 100.0)
+    assert acc >= 65.0, f"Expected cil_drift_free + dendritic_surprise_gating >= 65%, got {acc:.2f}%"
+
+
+def test_balanced_v2_crossmodal_and_cocktail_party():
+    """Verify balanced_v2 handles 100x modality scale mismatch & supports congruent visual rescue."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import CrossModalPAULASubstrate
+
+    T, Ca, Cv = 24, 6, 8
+    motifs_a, motifs_v = [], []
+    for k in range(3):
+        ma = np.zeros((T, Ca), dtype=np.float32)
+        mv = np.zeros((T, Cv), dtype=np.float32)
+        for t in range(1, T - 1):
+            ma[t, (k * 2 + (t // 2)) % Ca] = 5.0
+            mv[t, (k * 3 + (t // 2)) % Cv] = 0.05
+        motifs_a.append(ma)
+        motifs_v.append(mv)
+
+    Xa = np.stack([motifs_a[i % 3] for i in range(18)], axis=0)
+    Xv = np.stack([motifs_v[i % 3] for i in range(18)], axis=0)
+
+    csub = CrossModalPAULASubstrate(
+        Ca, Cv, enc_dim=24, hub_dim=32, eta_pred=0.05, p_drop_mod=0.5, balanced_v2=True, n_branches=2, seed=19
+    )
+    h_before = csub.hallucinate_crossmodal(Xa[:6], Xv[:6], batch_size=6)
+    for _ in range(80):
+        csub.train_step_crossmodal(torch.from_numpy(Xa), torch.from_numpy(Xv))
+    h_after = csub.hallucinate_crossmodal(Xa[:6], Xv[:6], batch_size=6)
+    assert h_after["a2v_mse_drop_pct"] > 20.0, f"Expected positive a2v drop, got {h_after['a2v_mse_drop_pct']:.2f}%"
+    assert h_after["v2a_mse_drop_pct"] > 20.0, f"Expected positive v2a drop, got {h_after['v2a_mse_drop_pct']:.2f}%"
+    assert h_after["a2v_mse"] < 0.80 * h_before["a2v_mse"]
+
+    cp = csub.evaluate_cocktail_party_denoising(Xa[:6], Xv[:6], drop_fracs=(0.5,), batch_size=6)
+    assert 0.5 in cp and np.isfinite(cp[0.5]["congruent_vis_masked_mse"])
+    assert cp[0.5]["congruent_vis_masked_mse"] < cp[0.5]["audio_only_masked_mse"]
+
     assert h_after["a2v_cos"] > h_after["a2v_shuffled_cos"] + 0.15
     assert h_after["v2a_cos"] > h_after["v2a_shuffled_cos"] + 0.15
     cs_match = csub.compute_congruence_surprise(Xa[:4], Xv[:4], batch_size=4)["combined_surprise"].mean()
