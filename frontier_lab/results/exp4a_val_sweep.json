@@ -1,0 +1,167 @@
+{
+  "best_no_flip_key": "5_Full_pool=avg_grid=1+2",
+  "best_no_flip_val": 80.24,
+  "winning_pool_mode": "avg",
+  "winning_grid_sizes": [
+    1,
+    2
+  ],
+  "best_flip_val": 83.58,
+  "best_flip_alpha": 0.0005,
+  "best_no_flip_alpha": 0.001,
+  "runs": {
+    "1_V1_mid(6x6,k=1600)": {
+      "feat_dim": 6400,
+      "best_val_acc": 76.9,
+      "best_alpha": 0.002,
+      "alpha_accs": {
+        "0.0005": 76.36,
+        "0.001": 76.68,
+        "0.002": 76.9,
+        "0.005": 76.4,
+        "0.02": 74.44,
+        "0.05": 73.02
+      },
+      "G": 1,
+      "flip_train": false,
+      "flip_eval": false,
+      "time_s": 78.25155158299822
+    },
+    "2_V1_mid+V1_fine(6x6+4x4)": {
+      "feat_dim": 9600,
+      "best_val_acc": 78.32000000000001,
+      "best_alpha": 0.001,
+      "alpha_accs": {
+        "0.0005": 78.18,
+        "0.001": 78.32000000000001,
+        "0.002": 78.3,
+        "0.005": 77.56,
+        "0.02": 75.42,
+        "0.05": 73.56
+      },
+      "G": 1,
+      "flip_train": false,
+      "flip_eval": false,
+      "time_s": 127.39016570799868
+    },
+    "3_V1_mid+V1_fine+WhitenedV2(avg,grid=2)": {
+      "feat_dim": 12800,
+      "best_val_acc": 80.16,
+      "best_alpha": 0.001,
+      "alpha_accs": {
+        "0.0005": 79.44,
+        "0.001": 80.16,
+        "0.002": 80.12,
+        "0.005": 79.47999999999999,
+        "0.02": 78.06,
+        "0.05": 76.74
+      },
+      "G": 1,
+      "flip_train": false,
+      "flip_eval": false,
+      "time_s": 163.02757149999888
+    },
+    "4_Full_pool=l2(grid=2)": {
+      "feat_dim": 12800,
+      "best_val_acc": 80.02,
+      "best_alpha": 0.005,
+      "alpha_accs": {
+        "0.0005": 79.3,
+        "0.001": 79.64,
+        "0.002": 79.84,
+        "0.005": 80.02,
+        "0.02": 78.96,
+        "0.05": 78.03999999999999
+      },
+      "G": 1,
+      "flip_train": false,
+      "flip_eval": false,
+      "time_s": 172.42241125000146
+    },
+    "4_Full_pool=avg_max_blend(grid=2)": {
+      "feat_dim": 12800,
+      "best_val_acc": 78.9,
+      "best_alpha": 0.05,
+      "alpha_accs": {
+        "0.0005": 74.78,
+        "0.001": 75.2,
+        "0.002": 75.88000000000001,
+        "0.005": 76.78,
+        "0.02": 78.78,
+        "0.05": 78.9
+      },
+      "G": 1,
+      "flip_train": false,
+      "flip_eval": false,
+      "time_s": 164.43418512500284
+    },
+    "5_Full_pool=avg_grid=1+2": {
+      "feat_dim": 16000,
+      "best_val_acc": 80.24,
+      "best_alpha": 0.001,
+      "alpha_accs": {
+        "0.0005": 79.64,
+        "0.001": 80.24,
+        "0.002": 80.06,
+        "0.005": 79.52,
+        "0.02": 78.02,
+        "0.05": 76.94
+      },
+      "G": 1,
+      "flip_train": false,
+      "flip_eval": false,
+      "time_s": 196.79114783299883
+    },
+    "5_Full_pool=avg_grid=3_G4": {
+      "feat_dim": 28800,
+      "best_val_acc": 79.75999999999999,
+      "best_alpha": 0.0005,
+      "alpha_accs": {
+        "0.0005": 79.75999999999999,
+        "0.001": 79.25999999999999,
+        "0.002": 78.75999999999999,
+        "0.005": 77.8,
+        "0.02": 76.25999999999999,
+        "0.05": 74.36
+      },
+      "G": 4,
+      "flip_train": false,
+      "flip_eval": false,
+      "time_s": 157.8653509169999
+    },
+    "6_Full_BilateralFlip_avg_g(1, 2)": {
+      "feat_dim": 16000,
+      "best_val_acc": 83.58,
+      "best_alpha": 0.0005,
+      "alpha_accs": {
+        "0.0005": 83.58,
+        "0.001": 83.58,
+        "0.002": 83.0,
+        "0.005": 82.3,
+        "0.02": 80.88,
+        "0.05": 79.60000000000001
+      },
+      "G": 1,
+      "flip_train": true,
+      "flip_eval": true,
+      "time_s": 334.8751481670006
+    },
+    "7_Full_MinicolumnsG4_avg_g(1, 2)": {
+      "feat_dim": 16000,
+      "best_val_acc": 79.28,
+      "best_alpha": 0.0005,
+      "alpha_accs": {
+        "0.0005": 79.28,
+        "0.001": 78.9,
+        "0.002": 78.42,
+        "0.005": 76.9,
+        "0.02": 74.78,
+        "0.05": 73.44000000000001
+      },
+      "G": 4,
+      "flip_train": true,
+      "flip_eval": true,
+      "time_s": 263.3882116249988
+    }
+  }
+}

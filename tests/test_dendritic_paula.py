@@ -567,6 +567,16 @@ def test_paula_d_v2_resonance_sfa_neurobench_and_columnar_order_invariance():
     fg1.fit_stream(R, y, batch_size=256)
     assert np.max(np.abs(sm1.predict_scores(R) - fg1.predict_scores(R))) < 1e-11
 
+    # Verify interleaved minicolumns (G=4) are exact-order-invariant (< 1e-10)
+    col_il_iid = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=4, alpha=2.0, fast_gram_mode=True, interleaved=True)
+    col_il_seq = ColumnarBlockDecorrelatedReadout(feat_dim=D, num_outputs=C, n_columns=4, alpha=2.0, fast_gram_mode=True, interleaved=True)
+    col_il_iid.fit_stream(R, y, batch_size=32)
+    for c in range(C):
+        mask = y == c
+        col_il_seq.fit_stream(R[mask], y[mask], batch_size=8)
+    assert np.max(np.abs(col_il_iid.predict_scores(R) - col_il_seq.predict_scores(R))) < 1e-10
+    assert len(col_il_iid.col_indices[0]) == D // 4
+
 
 def test_reliability_gated_rank_fuse_scale_invariance_and_dropout_recovery():
     from neuron.extensions.dendritic_paula import reliability_gated_rank_fuse
@@ -788,3 +798,106 @@ def test_paula_cortex_v3_divisive_softwta_scale_invariance_and_learning():
     assert fk1.shape == (12, kv.feat_dim)
     assert np.max(np.abs(fk1 - fk10)) < 1e-4
     assert np.max(np.abs(fk1 - fk01)) < 1e-4
+
+
+def test_paula_cortex_v4_multiscale_continual_neurogenesis_and_auditory():
+    import pytest
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_cortex_v4 import (
+        ContinualPAULAKrotovCortex,
+        PAULAKrotovAuditorySTRF,
+        PAULAMultiScaleKrotovCortex,
+        PitchTimeEquivariantPAULAD,
+    )
+    from frontier_lab.paula_delay_cortex import ColumnarBlockDecorrelatedReadout
+
+    rng = np.random.default_rng(42)
+
+    # 1. PAULAMultiScaleKrotovCortex: scale invariance, active units, streaming vs batch equivalence
+    X_img = rng.uniform(0.05, 1.0, size=(16, 3, 20, 20)).astype(np.float32)
+    y_img = np.array([i % 4 for i in range(16)], dtype=np.int64)
+    ms = PAULAMultiScaleKrotovCortex(
+        in_channels=3, stream_specs=((6, 16), (4, 12)), use_v2=True, k2=10, c_lat=8,
+        grid_sizes=(2,), pool_mode="avg_max_blend", krotov_epochs=2, device="cpu", seed=11,
+    )
+    st = ms.fit_unsupervised(X_img, n_patches=600)
+    assert st["s0_ps6_active"] >= 4
+    assert st["s1_ps4_active"] >= 4
+    assert st["v2_active"] >= 3
+
+    f1 = ms.extract_features(X_img, batch_size=8)
+    f10 = ms.extract_features(X_img * 10.0, batch_size=8)
+    f01 = ms.extract_features(X_img * 0.1, batch_size=8)
+    assert f1.shape == (16, ms.feat_dim)
+    assert np.max(np.abs(f1 - f10)) < 1e-4
+    assert np.max(np.abs(f1 - f01)) < 1e-4
+
+    ro_batch = ColumnarBlockDecorrelatedReadout(ms.feat_dim, 4, n_columns=2, alpha=0.5, fast_gram_mode=True)
+    ro_stream = ColumnarBlockDecorrelatedReadout(ms.feat_dim, 4, n_columns=2, alpha=0.5, fast_gram_mode=True)
+    ro_batch.fit_stream(f1, y_img, batch_size=8)
+    ms.fit_readout_streaming(ro_stream, X_img, y_img, batch_size=8, bilateral_flip_train=False)
+    assert np.max(np.abs(ro_batch.predict_scores(f1) - ro_stream.predict_scores(f1))) < 1e-4
+    ro_batch.set_alpha(1.0)
+    ro_stream.set_alpha(1.0)
+    assert np.max(np.abs(ro_batch.predict_scores(f1) - ro_stream.predict_scores(f1))) < 1e-4
+
+    # 2. ContinualPAULAKrotovCortex: exact 0.0 Cohort-0 drift after Cohort-1 recruitment
+    X_t0 = rng.uniform(0.0, 0.4, size=(24, 3, 18, 18)).astype(np.float32)
+    X_t1 = rng.uniform(0.5, 1.0, size=(24, 3, 18, 18)).astype(np.float32)
+    X_t1[:, :, :9, :] *= 0.2
+    y_t0 = np.array([i % 2 for i in range(24)], dtype=np.int64)
+    y_t1 = np.array([2 + (i % 2) for i in range(24)], dtype=np.int64)
+
+    cn = ContinualPAULAKrotovCortex(
+        in_channels=3, n_classes=4, n_tasks=2, mode="neurogenesis", patch_size=4,
+        k_total=32, k_base=16, krotov_epochs=2, device="cpu", seed=11,
+    )
+    cn.observe_and_train_task(0, X_t0, y_t0)
+    w0_locked = cn.cohorts[0]["w"].clone()
+    r0_before = cn.extract_cohort_features(X_t0, 0)
+    st1 = cn.observe_and_train_task(1, X_t1, y_t1)
+    assert st1["mean_novelty"] > 0.0
+    assert st1["recruited_k"] > 0.0
+    assert len(cn.cohorts) == 2
+    assert float((cn.cohorts[0]["w"] - w0_locked).abs().max().item()) == 0.0
+    assert np.max(np.abs(cn.extract_cohort_features(X_t0, 0) - r0_before)) == 0.0
+    scores = cn.predict_scores(np.concatenate([X_t0[:4], X_t1[:4]], axis=0))
+    cache_check = {}
+    scores_c1 = cn.predict_scores_cached(np.concatenate([X_t0[:4], X_t1[:4]], axis=0), cache_check)
+    scores_c2 = cn.predict_scores_cached(np.concatenate([X_t0[:4], X_t1[:4]], axis=0), cache_check)
+    assert scores.shape == (8, 4)
+    assert np.max(np.abs(scores - scores_c1)) == 0.0
+    assert np.max(np.abs(scores - scores_c2)) == 0.0
+
+    # 3. PAULAKrotovAuditorySTRF & PitchTimeEquivariantPAULAD: scale invariance & time-reversal sensitivity
+    X_aud = np.zeros((8, 28, 36), dtype=np.float64)
+    for i in range(8):
+        for t in range(4, 14):
+            X_aud[i, t, min(35, t + (i % 4) * 3)] = 1.0 + 0.2 * (i % 3)
+    strf = PAULAKrotovAuditorySTRF(
+        n_channels=36, kernel_size=(5, 7), stride=(1, 2), k_strf=16,
+        n_phases=4, n_freq_bands=6, freq_shifts=(-2, 0, 2), krotov_epochs=2, device="cpu", seed=11,
+    )
+    st_s = strf.fit_unsupervised(X_aud, n_patches=400)
+    assert st_s["strf_active"] >= 4
+    fs1 = strf.forward(X_aud, batch_size=4)
+    fs10 = strf.forward(X_aud * 10.0, batch_size=4)
+    fs01 = strf.forward(X_aud * 0.1, batch_size=4)
+    fs_rev = strf.forward(X_aud[:, ::-1, :].copy(), batch_size=4)
+    assert fs1.shape == (8, strf.feat_dim)
+    assert np.max(np.abs(fs1 - fs10)) < 1e-4
+    assert np.max(np.abs(fs1 - fs01)) < 1e-4
+    assert np.linalg.norm(fs1 - fs_rev) > 0.1
+
+    pte = PitchTimeEquivariantPAULAD(
+        n_inputs=36,
+        scales=[dict(h_neurons=24, fan_in=8, max_in_delay=8, psp_decay=0.55, res_omega_max=2.0)],
+        freq_shifts=(-2, 0, 2), time_scales=(0.85, 1.0, 1.15), onset_align=True, shunting_eps=1e-9, seed=11,
+    )
+    fp1 = pte.forward(X_aud)
+    fp10 = pte.forward(X_aud * 10.0)
+    fp01 = pte.forward(X_aud * 0.1)
+    assert fp1.shape == (8, pte.feat_dim)
+    assert np.max(np.abs(fp1 - fp10)) < 1e-4
+    assert np.max(np.abs(fp1 - fp01)) < 1e-3
+

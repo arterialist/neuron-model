@@ -747,6 +747,7 @@ class ColumnarBlockDecorrelatedReadout:
         top_m_rank: int = 5,
         n_phases: int = 1,
         fast_gram_mode: bool = True,
+        interleaved: bool = False,
     ):
         self.D = int(feat_dim)
         self.C = int(num_outputs)
@@ -756,8 +757,11 @@ class ColumnarBlockDecorrelatedReadout:
         self.top_m_rank = int(top_m_rank)
         self.n_phases = int(max(1, n_phases))
         self.fast_gram_mode = bool(fast_gram_mode)
+        self.interleaved = bool(interleaved)
 
-        if self.n_phases > 1 and self.D % self.n_phases == 0:
+        if self.interleaved and self.G > 1:
+            self.col_indices = [np.arange(g, self.D, self.G, dtype=np.intp) for g in range(self.G)]
+        elif self.n_phases > 1 and self.D % self.n_phases == 0:
             h_total = self.D // self.n_phases
             h_edges = np.linspace(0, h_total, self.G + 1, dtype=int)
             self.col_indices = []
@@ -800,6 +804,14 @@ class ColumnarBlockDecorrelatedReadout:
         Y = np.zeros((len(y_arr), self.C), dtype=np.float64)
         Y[np.arange(len(y_arr)), y_arr.astype(np.int64)] = 1.0
         return Y
+
+    def set_alpha(self, alpha: float) -> None:
+        self.alpha = float(alpha)
+        if self.fast_gram_mode:
+            self._dirty = [True] * self.G
+        else:
+            for col in self.columns:
+                col.alpha = self.alpha
 
     def _solve_column(self, g: int) -> None:
         if self._dirty[g]:
