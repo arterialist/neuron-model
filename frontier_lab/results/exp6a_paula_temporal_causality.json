@@ -1,0 +1,246 @@
+{
+  "seeds": [
+    11,
+    23,
+    44,
+    57,
+    71
+  ],
+  "tasks": {
+    "temporal_xor": {
+      "rate_only_baseline": {
+        "mean": 50.0,
+        "std": 0.0,
+        "vals": [
+          50.0,
+          50.0,
+          50.0,
+          50.0,
+          50.0
+        ]
+      },
+      "vanilla_paula": {
+        "acc_mean": 40.0,
+        "acc_std": 20.0,
+        "vals": [
+          0.0,
+          50.0,
+          50.0,
+          50.0,
+          50.0
+        ],
+        "mean_spikes": 0.15000000447034836,
+        "hidden_m": 0.0
+      },
+      "elig_frozen_hid": {
+        "acc_mean": 90.0,
+        "acc_std": 20.0,
+        "vals": [
+          100.0,
+          100.0,
+          50.0,
+          100.0,
+          100.0
+        ],
+        "mean_spikes": 0.6159722241262594,
+        "hidden_m": 0.0
+      },
+      "retro_aligned_fixed_delay": {
+        "acc_mean": 95.0,
+        "acc_std": 10.0,
+        "vals": [
+          100.0,
+          100.0,
+          75.0,
+          100.0,
+          100.0
+        ],
+        "mean_spikes": 0.5166666699573398,
+        "hidden_m": 0.07815107107162475
+      },
+      "evolved_aligned_retro_delays": {
+        "acc_mean": 95.0,
+        "acc_std": 10.0,
+        "vals": [
+          100.0,
+          100.0,
+          75.0,
+          100.0,
+          100.0
+        ],
+        "mean_spikes": 0.49791667082657415,
+        "hidden_m": 0.0856177680194378
+      },
+      "evolved_sym_retro_delays": {
+        "acc_mean": 75.0,
+        "acc_std": 22.360679774997898,
+        "vals": [
+          50.0,
+          100.0,
+          50.0,
+          100.0,
+          75.0
+        ],
+        "mean_spikes": 0.73194444719702,
+        "hidden_m": 0.9273762106895447
+      }
+    },
+    "spike_order": {
+      "rate_only_baseline": {
+        "mean": 50.0,
+        "std": 0.0,
+        "vals": [
+          50.0,
+          50.0,
+          50.0,
+          50.0,
+          50.0
+        ]
+      },
+      "vanilla_paula": {
+        "acc_mean": 50.0,
+        "acc_std": 0.0,
+        "vals": [
+          50.0,
+          50.0,
+          50.0,
+          50.0,
+          50.0
+        ],
+        "mean_spikes": 0.10347222530593474,
+        "hidden_m": 0.0
+      },
+      "elig_frozen_hid": {
+        "acc_mean": 90.0,
+        "acc_std": 20.0,
+        "vals": [
+          100.0,
+          100.0,
+          50.0,
+          100.0,
+          100.0
+        ],
+        "mean_spikes": 0.6368055572112401,
+        "hidden_m": 0.0
+      },
+      "retro_aligned_fixed_delay": {
+        "acc_mean": 86.875,
+        "acc_std": 19.40521837032503,
+        "vals": [
+          84.375,
+          100.0,
+          50.0,
+          100.0,
+          100.0
+        ],
+        "mean_spikes": 0.37777778295179204,
+        "hidden_m": 0.10691816359758377
+      },
+      "evolved_aligned_retro_delays": {
+        "acc_mean": 85.625,
+        "acc_std": 18.708286933869708,
+        "vals": [
+          84.375,
+          93.75,
+          50.0,
+          100.0,
+          100.0
+        ],
+        "mean_spikes": 0.3944444498668115,
+        "hidden_m": 0.08850928321480751
+      },
+      "evolved_sym_retro_delays": {
+        "acc_mean": 65.0,
+        "acc_std": 25.57159068184848,
+        "vals": [
+          37.5,
+          56.25,
+          93.75,
+          96.875,
+          40.625
+        ],
+        "mean_spikes": 0.6784722178553542,
+        "hidden_m": 1.759627342224121
+      }
+    },
+    "interval_disc": {
+      "rate_only_baseline": {
+        "mean": 50.0,
+        "std": 0.0,
+        "vals": [
+          50.0,
+          50.0,
+          50.0,
+          50.0,
+          50.0
+        ]
+      },
+      "vanilla_paula": {
+        "acc_mean": 40.0,
+        "acc_std": 20.0,
+        "vals": [
+          0.0,
+          50.0,
+          50.0,
+          50.0,
+          50.0
+        ],
+        "mean_spikes": 0.15000000447034836,
+        "hidden_m": 0.0
+      },
+      "elig_frozen_hid": {
+        "acc_mean": 77.5,
+        "acc_std": 20.482462010217425,
+        "vals": [
+          100.0,
+          78.125,
+          50.0,
+          100.0,
+          59.375
+        ],
+        "mean_spikes": 0.6902777763083576,
+        "hidden_m": 0.0
+      },
+      "retro_aligned_fixed_delay": {
+        "acc_mean": 78.125,
+        "acc_std": 23.21771952625839,
+        "vals": [
+          100.0,
+          50.0,
+          100.0,
+          50.0,
+          90.625
+        ],
+        "mean_spikes": 0.4437500074505806,
+        "hidden_m": 0.10207011252641678
+      },
+      "evolved_aligned_retro_delays": {
+        "acc_mean": 75.0,
+        "acc_std": 19.26379375927805,
+        "vals": [
+          100.0,
+          50.0,
+          56.25,
+          78.125,
+          90.625
+        ],
+        "mean_spikes": 0.4423611178373298,
+        "hidden_m": 0.10397308170795441
+      },
+      "evolved_sym_retro_delays": {
+        "acc_mean": 72.5,
+        "acc_std": 18.477181873868105,
+        "vals": [
+          50.0,
+          87.5,
+          100.0,
+          65.625,
+          59.375
+        ],
+        "mean_spikes": 0.5055555546035368,
+        "hidden_m": 0.8485008358955384
+      }
+    }
+  },
+  "total_time_s": 363.21
+}

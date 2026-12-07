@@ -338,3 +338,91 @@ def load_av_digits(
     if use_cache:
         np.savez_compressed(cache_file, **out)
     return out
+
+
+def _bin_events_h5(
+    h5_path: Path,
+    n_bins: int = 50,
+    n_channels: int = 140,
+    max_time: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Read an SHD/SSC HDF5 split and bin spikes into [N, T, C] uint8 counts."""
+    orig_channels = 700
+    chan_div = max(1, orig_channels // n_channels)
+    actual_c = (orig_channels + chan_div - 1) // chan_div
+
+    with h5py.File(h5_path, "r") as f:
+        labels = np.asarray(f["labels"][:], dtype=np.int64)
+        times_ds = f["spikes"]["times"]
+        units_ds = f["spikes"]["units"]
+        n = len(labels)
+        X = np.zeros((n, n_bins, actual_c), dtype=np.int32)
+        for i in range(n):
+            t = np.asarray(times_ds[i], dtype=np.float64)
+            u = np.asarray(units_ds[i], dtype=np.int64)
+            if t.size == 0:
+                continue
+            valid = (t >= 0.0) & (t < max_time) & (u >= 0) & (u < orig_channels)
+            if not np.any(valid):
+                continue
+            tb = np.clip((t[valid] / max_time * n_bins).astype(np.int64), 0, n_bins - 1)
+            cb = np.clip(u[valid] // chan_div, 0, actual_c - 1)
+            np.add.at(X[i], (tb, cb), 1)
+
+    return np.clip(X[:, :, :n_channels], 0, 255).astype(np.uint8), labels
+
+
+def load_ssc(
+    data_dir: Optional[Path] = None,
+    n_bins: int = 50,
+    n_channels: int = 140,
+    max_time: float = 1.0,
+    use_cache: bool = True,
+) -> Dict[str, np.ndarray]:
+    """Load Spiking Speech Commands (35 classes) with disk-conscious streaming download.
+
+    Downloads ssc_train/valid/test.h5.gz one split at a time, decompresses, bins into
+    compact uint8 [N, T, C] arrays in cache, and immediately deletes temporary .h5/.h5.gz.
+    """
+    import gzip
+    import shutil
+    import urllib.request
+
+    _ = data_dir  # cache is canonical under DEFAULT_CACHE_DIR
+    cache_dir = DEFAULT_CACHE_DIR
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"ssc_T{n_bins}_C{n_channels}_M{max_time:.2f}.npz"
+
+    if use_cache and cache_file.exists():
+        d = np.load(cache_file)
+        return {k: d[k] for k in d.files}
+
+    tmp_dir = cache_dir / "_tmp_ssc"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    base_url = "https://zenkelab.org/datasets/ssc"
+    splits: Dict[str, np.ndarray] = {}
+
+    try:
+        for sp_name, prefix in [("valid", "va"), ("test", "te"), ("train", "tr")]:
+            gz_path = tmp_dir / f"ssc_{sp_name}.h5.gz"
+            h5_path = tmp_dir / f"ssc_{sp_name}.h5"
+            url = f"{base_url}/ssc_{sp_name}.h5.gz"
+            print(f"Downloading {url} -> {gz_path} ...", flush=True)
+            urllib.request.urlretrieve(url, gz_path)
+            print(f"Decompressing {gz_path} -> {h5_path} ...", flush=True)
+            with gzip.open(gz_path, "rb") as f_in, open(h5_path, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+            gz_path.unlink(missing_ok=True)
+            print(f"Binning {h5_path} (T={n_bins}, C={n_channels}) ...", flush=True)
+            X_sp, y_sp = _bin_events_h5(h5_path, n_bins=n_bins, n_channels=n_channels, max_time=max_time)
+            h5_path.unlink(missing_ok=True)
+            splits[f"X_{sp_name}"] = X_sp
+            splits[f"y_{sp_name}"] = y_sp
+            print(f"  Cached split '{sp_name}': X={X_sp.shape}, y={y_sp.shape}, classes={len(np.unique(y_sp))}", flush=True)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if use_cache:
+        np.savez_compressed(cache_file, **splits)
+        print(f"Saved compact SSC cache to {cache_file}", flush=True)
+    return splits
