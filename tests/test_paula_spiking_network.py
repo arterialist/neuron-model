@@ -355,3 +355,212 @@ def test_predictive_substrate_reduces_surprise_and_completes():
     assert after_p["pred_cos"] > after_p["persist_cos"] and after_p["pred_mse"] < after_p["persist_mse"]
     assert after_c["sensory_completion_cos"] > before_c["sensory_completion_cos"] + 0.15
     assert after_c["sensory_completion_cos"] > shuf_c["sensory_completion_cos"] + 0.10
+
+
+def test_centered_diff_delay_and_deep_direct_retro():
+    """Verify centered_diff delay learning converges & direct_retro trains 2-hidden Temporal XOR."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer, PAULASpikingNetwork
+
+    # 1. Centered-diff delay convergence: align a 2-channel coincidence separated by 7 ticks
+    cfg_d = PAULASpikingConfig(
+        delta_decay=0.95,
+        gamma_e=0.85,
+        lambda_param=6.0,
+        r_base=0.22,
+        b_base=0.60,
+        c=3,
+        max_delay=12,
+        eligibility_traces=True,
+        plastic_delays=True,
+        delay_elig_mode="centered_diff",
+        local_rms_norm=True,
+        psi_width=0.55,
+    )
+    lyr = PAULASpikingLayer(2, 1, cfg_d, init_delay_mode="zero", allow_negative_weights=False, seed=42)
+    lyr.u_i_info.fill_(1.05)
+    lyr.delays = torch.tensor([[2.0], [2.0]], dtype=torch.float32)
+    lyr._dirty_bins = True
+
+    X_cd = torch.zeros((4, 28, 2), dtype=torch.float32)
+    X_cd[:, 5, 0] = 1.0
+    X_cd[:, 12, 1] = 1.0
+    d0_init = float(lyr.delays[0, 0].item())
+    out_cd0 = lyr.forward_sequence(X_cd, record_traces=False)
+    for _ in range(90):
+        out = lyr.forward_sequence(X_cd, record_traces=True)
+        # Target coincidence reward arrives around second channel arrival (t=12..18)
+        mod = torch.zeros((28, 4, 1), dtype=torch.float32)
+        mod[12:19, :, 0] = 1.0
+        lyr.update_from_mod_seq(out, mod, lr_w=0.0, lr_d=0.08)
+    out_cd1 = lyr.forward_sequence(X_cd, record_traces=False)
+    d0_after = float(lyr.delays[0, 0].item())
+    d1_after = float(lyr.delays[1, 0].item())
+    assert d0_after > d1_after + 2.5, f"Centered-diff delay failed to align coincidence: d0={d0_after:.2f} vs d1={d1_after:.2f} (init={d0_init:.2f})"
+    assert out_cd1["mean_spikes"] > out_cd0["mean_spikes"]
+
+    # 2. Deep 2-hidden PAULA solves Temporal XOR cleanly with direct_retro + local_pred_aux_weight
+    rng = np.random.default_rng(17)
+    pats = np.zeros((4, 24, 2), dtype=np.float32)
+    ys = np.array([0, 1, 1, 0], dtype=np.int64)
+    for idx, (a, b) in enumerate([(0, 0), (0, 1), (1, 0), (1, 1)]):
+        pats[idx, 3:5, a] = 1.0
+        pats[idx, 12:14, b] = 1.0
+    X_xor = np.repeat(pats, 8, axis=0)
+    y_xor = np.repeat(ys, 8, axis=0)
+
+    cfg_deep = PAULASpikingConfig(
+        delta_decay=0.95,
+        heterogeneous_decay=True,
+        decay_min=0.82,
+        decay_max=0.97,
+        sfa_enabled=True,
+        sfa_inc=0.15,
+        lambda_param=6.0,
+        heterogeneous_lambda=True,
+        r_base=0.18,
+        b_base=0.55,
+        c=3,
+        max_delay=12,
+        homeostatic_r=True,
+        f_target=0.12,
+        k_homeo=1.5,
+        ei_shunting=True,
+        g_shunt=1.2,
+        eligibility_traces=True,
+        delay_elig_mode="centered_diff",
+        retrograde_credit="direct_retro",
+        plastic_delays=True,
+        local_rms_norm=True,
+        n_ro_windows=4,
+        local_pred_aux_weight=0.15,
+        eta_post=0.025,
+        eta_delay=0.06,
+        eta_ro=0.05,
+    )
+    net = PAULASpikingNetwork(2, [32, 24], 2, cfg=cfg_deep, hid_init_scale=4.2, seed=17)
+    X_t = torch.from_numpy(X_xor)
+    y_t = torch.from_numpy(y_xor)
+    for _ in range(70):
+        perm = rng.permutation(len(X_xor))
+        net.train_step_online(X_t[perm], y_t[perm])
+    acc = float((net.predict_scores(X_xor).argmax(axis=1) == y_xor).mean() * 100.0)
+    assert acc >= 85.0, f"Deep 2-hidden direct_retro Temporal XOR failed: {acc:.2f}%"
+
+
+def test_cil_local_margin_reduces_forgetting():
+    """Verify cil_mode + ro_norm_homeostasis + u_i.plast retains early tasks in 4-task (8-class) CIL."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    T, C = 24, 16
+    # 8 classes sharing overlapping input band & high background interference (mirrors real SHD overlap)
+    X_list, y_list = [], []
+    rng = np.random.default_rng(29)
+    for cls in range(8):
+        for _ in range(20):
+            x = (rng.random((T, C)) < 0.14).astype(np.float32) * 0.6
+            # Each class has a temporal order motif over overlapping shared channels [0..7]
+            c_a = cls % 4
+            c_b = (cls // 4) * 2 + 4
+            x[4:7, c_a] = 1.0
+            x[12:15, c_b] = 1.0
+            x[18:21, (c_a + c_b) % 8] = 1.0
+            X_list.append(x)
+            y_list.append(cls)
+    X_all = np.stack(X_list, axis=0)
+    y_all = np.asarray(y_list, dtype=np.int64)
+
+    def _run_cil(use_cil: bool) -> float:
+        cfg = PAULASpikingConfig(
+            lambda_param=6.0,
+            r_base=0.25,
+            b_base=0.70,
+            c=3,
+            max_delay=8,
+            homeostatic_r=True,
+            ei_shunting=True,
+            eligibility_traces=True,
+            retrograde_credit="aligned_retro",
+            plastic_delays=True,
+            local_rms_norm=True,
+            n_ro_windows=4,
+            dendritic_kwta_frac=0.20 if use_cil else 0.0,
+            metaplastic_consolidation=use_cil,
+            alpha_consol=2.0,
+            beta_consol=12.0,
+            cil_mode=use_cil,
+            ro_norm_homeostasis=use_cil,
+            cil_comp_thresh=0.35,
+            cil_neg_scale=0.35,
+            eta_post=0.02 if not use_cil else 0.003,
+            eta_ro=0.05,
+            wd_ro=0.02,
+        )
+        net = PAULASpikingNetwork(C, [64], 8, cfg=cfg, learn_hidden=not use_cil, hid_init_scale=3.2, seed=29)
+        if use_cil:
+            net.pretrain_predictive_unsupervised(X_all, epochs=6, batch_size=16)
+        for task_id in range(4):
+            tm = (y_all >= 2 * task_id) & (y_all < 2 * (task_id + 1))
+            xt = torch.from_numpy(X_all[tm])
+            yt = torch.from_numpy(y_all[tm])
+            for _ in range(25):
+                perm = rng.permutation(len(xt))
+                for s0 in range(0, len(xt), 8):
+                    idx = perm[s0 : s0 + 8]
+                    net.train_step_online(xt[idx], yt[idx])
+        preds = net.predict_scores(X_all).argmax(axis=1)
+        return float((preds == y_all).mean() * 100.0)
+
+    acc_naive = _run_cil(False)
+    acc_cil = _run_cil(True)
+    assert acc_naive < 50.0, f"Expected naive softmax to forget in 4-task CIL, got {acc_naive:.2f}%"
+    assert acc_cil >= 75.0 and acc_cil > acc_naive + 25.0, f"CIL failed: cil={acc_cil:.2f}% vs naive={acc_naive:.2f}%"
+
+
+def test_deep_hierarchical_and_crossmodal_alerm_substrates():
+    """Verify DeepPAULAPredictiveSubstrate & CrossModalPAULASubstrate work 100% label-free."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import CrossModalPAULASubstrate, DeepPAULAPredictiveSubstrate
+
+    T, Ca, Cv = 24, 6, 8
+    motifs_a, motifs_v = [], []
+    for k in range(2):
+        ma = np.zeros((T, Ca), dtype=np.float32)
+        mv = np.zeros((T, Cv), dtype=np.float32)
+        for t in range(1, T - 1):
+            ma[t, (k * 3 + (t // 2)) % Ca] = 1.0
+            mv[t, (k * 4 + (t // 2)) % Cv] = 1.0
+        motifs_a.append(ma)
+        motifs_v.append(mv)
+
+    Xa = np.stack([motifs_a[i % 2] for i in range(12)], axis=0)
+    Xv = np.stack([motifs_v[i % 2] for i in range(12)], axis=0)
+
+    # 1. DeepPAULAPredictiveSubstrate
+    dsub = DeepPAULAPredictiveSubstrate(Ca, h1_dim=24, h2_dim=16, horizons=(1, 3), eta_pred=0.04, seed=11)
+    before = dsub.evaluate_multi_horizon(Xa[:4], batch_size=4)
+    for _ in range(25):
+        dsub.train_step_predictive(torch.from_numpy(Xa))
+    after = dsub.evaluate_multi_horizon(Xa[:4], batch_size=4)
+    assert after[1]["pred_mse"] < 0.70 * before[1]["pred_mse"]
+    assert after[3]["pred_mse"] < 0.80 * before[3]["pred_mse"]
+    st = dsub.compute_surprise_trace(Xa[:4], batch_size=4)
+    assert st["per_tick_mse"].shape == (4, T - 1)
+    comp = dsub.autonomous_complete(Xa[:4], cue_frac=0.4, batch_size=4)
+    assert comp["sensory_completion_cos"] > 0.25
+
+    # 2. CrossModalPAULASubstrate
+    csub = CrossModalPAULASubstrate(Ca, Cv, enc_dim=20, hub_dim=28, eta_pred=0.05, p_drop_mod=0.5, seed=11)
+    h_before = csub.hallucinate_crossmodal(Xa[:4], Xv[:4], batch_size=4)
+    for _ in range(70):
+        csub.train_step_crossmodal(torch.from_numpy(Xa), torch.from_numpy(Xv))
+    h_after = csub.hallucinate_crossmodal(Xa[:4], Xv[:4], batch_size=4)
+    assert h_after["a2v_mse"] < 0.80 * h_before["a2v_mse"], f"a2v before={h_before['a2v_mse']:.4f}, after={h_after['a2v_mse']:.4f}"
+    assert h_after["v2a_mse"] < 0.75 * h_before["v2a_mse"], f"v2a before={h_before['v2a_mse']:.4f}, after={h_after['v2a_mse']:.4f}"
+    assert h_after["a2v_cos"] > h_after["a2v_shuffled_cos"] + 0.15
+    assert h_after["v2a_cos"] > h_after["v2a_shuffled_cos"] + 0.15
+    cs_match = csub.compute_congruence_surprise(Xa[:4], Xv[:4], batch_size=4)["combined_surprise"].mean()
+    cs_mism = csub.compute_congruence_surprise(Xa[:4], Xv[1:5], batch_size=4)["combined_surprise"].mean()
+    assert cs_mism > cs_match, f"Expected mism ({cs_mism:.4f}) > match ({cs_match:.4f})"
+
