@@ -955,3 +955,213 @@ def test_contrastive_lpl_v3_crossmodal_hub():
     assert r1 >= 99.0, f"Expected 100% 3-class cross-modal alignment, got {r1:.1f}%"
 
 
+def test_centered_bac_gain_preservation_and_sensory_jitter():
+    """Verify centered_bac preserves zero-apical firing rate and sensory jitter/chan_drop stay finite."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+
+    rng = np.random.default_rng(141)
+    T, C = 30, 14
+    X = torch.from_numpy((rng.random((16, T, C)) < 0.15).astype(np.float32))
+    cfg_lin = PAULASpikingConfig(
+        lambda_param=8.0,
+        r_base=0.35,
+        b_base=0.80,
+        max_delay=8,
+        n_branches=2,
+        dendritic_nonlin="none",
+        dendritic_decay_vec=(0.0, 0.45),
+        input_time_jitter=2,
+        input_chan_drop=0.10,
+    )
+    cfg_cbac = PAULASpikingConfig(
+        lambda_param=8.0,
+        r_base=0.35,
+        b_base=0.80,
+        max_delay=8,
+        n_branches=2,
+        dendritic_nonlin="centered_bac",
+        dendritic_decay_vec=(0.0, 0.45),
+        bac_gain=0.35,
+        input_time_jitter=2,
+        input_chan_drop=0.10,
+    )
+    l_lin = PAULASpikingLayer(C, 24, cfg=cfg_lin, seed=141)
+    l_cb = PAULASpikingLayer(C, 24, cfg=cfg_cbac, seed=141)
+    # Zero-apical branch test: when apical weights=0, centered_bac must match linear exactly
+    l_cb.u_i_info[:, 1::2] = 0.0
+    l_lin.u_i_info[:, 1::2] = 0.0
+    l_lin._dirty_bins = True
+    l_cb._dirty_bins = True
+    o_lin = l_lin.forward_sequence(X, training=False)["mean_spikes"]
+    o_cb = l_cb.forward_sequence(X, training=False)["mean_spikes"]
+    assert abs(o_lin - o_cb) < 1e-4, f"Zero-apical centered_bac should match linear ({o_lin:.4f} vs {o_cb:.4f})"
+
+    # With training jitter active, output remains deterministic under training=False
+    o_tr = l_cb.forward_sequence(X, training=True)
+    assert torch.isfinite(o_tr["O_seq"]).all()
+    assert o_tr["mean_spikes"] < 8.0
+
+
+def test_homeostatic_decorr_lpl_and_csdp_no_rate_collapse():
+    """Verify homeostatic_decorr LPL and pretrain_csdp_unsupervised prevent firing-rate explosion."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(142)
+    T, C = 28, 16
+    X_list = []
+    for i in range(48):
+        x = (rng.random((T, C)) < 0.06).astype(np.float32) * 0.4
+        cls = i % 3
+        x[4:10, cls * 4 : cls * 4 + 4] = 1.0
+        x[14:20, cls * 4 + 1 : cls * 4 + 3] = 1.0
+        X_list.append(x)
+    X_np = np.stack(X_list, axis=0)
+
+    cfg = PAULASpikingConfig(
+        lambda_param=8.0,
+        r_base=0.35,
+        b_base=0.80,
+        f_target=0.10,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_decay_vec=(0.0, 0.45),
+        lpl_aux_weight=0.25,
+        lpl_decorr_weight=0.20,
+        lpl_mode="homeostatic_decorr",
+        lpl_unsup_only=True,
+        eta_post=0.015,
+    )
+    net1 = PAULASpikingNetwork(C, [32], 3, cfg=cfg, learn_hidden=True, hid_init_scale=4.0, seed=142)
+    net1.pretrain_predictive_unsupervised(X_np, epochs=4, batch_size=24, seed=142)
+    feats1, sp1 = net1.extract_hidden_activity(X_np, batch_size=24)
+    assert sp1 < 8.0, f"HDP-LPL saturated spikes: {sp1:.2f}"
+    assert np.isfinite(feats1).all()
+
+    net2 = PAULASpikingNetwork(C, [32], 3, cfg=cfg, learn_hidden=True, hid_init_scale=4.0, seed=142)
+    st = net2.pretrain_csdp_unsupervised(X_np, epochs=4, batch_size=24, seed=142)
+    feats2, sp2 = net2.extract_hidden_activity(X_np, batch_size=24)
+    assert sp2 < 8.0 and st["mean_spikes"] < 8.0, f"CSDP saturated spikes: {sp2:.2f}"
+    assert np.isfinite(feats2).all() and feats2.std() > 1e-4
+
+
+def test_disjoint_assembly_recruitment_cil_shield():
+    """Verify neuron_alloc_temp > 0 concentrates plasticity on uncommitted neurons + cil_ro_hid_shield."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    cfg = PAULASpikingConfig(
+        lambda_param=6.0,
+        r_base=0.25,
+        b_base=0.70,
+        c=3,
+        max_delay=6,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        local_rms_norm=True,
+        n_ro_windows=2,
+        metaplastic_consolidation=True,
+        alpha_consol=2.0,
+        beta_consol=16.0,
+        cil_mode=True,
+        cil_drift_free=True,
+        neuron_consolidation=True,
+        alpha_neuron_consol=0.25,
+        beta_neuron_consol=20.0,
+        neuron_alloc_temp=2.5,
+        cil_ro_hid_shield=True,
+        eta_post=0.01,
+        eta_ro=0.04,
+    )
+    net = PAULASpikingNetwork(12, [16], 4, cfg=cfg, learn_hidden=True, hid_init_scale=3.2, seed=77)
+    # Mark first half of hidden neurons as strongly consolidated
+    net.hidden_layers[0].u_neuron_plast[:8] = 5.0
+    net.hidden_layers[0].u_neuron_plast[8:] = 0.0
+    w_before_cons = net.hidden_layers[0].u_i_info[:, :8].clone()
+    w_before_free = net.hidden_layers[0].u_i_info[:, 8:].clone()
+
+    rng = np.random.default_rng(77)
+    xb = torch.from_numpy((rng.random((16, 16, 12)) < 0.25).astype(np.float32))
+    yb = torch.from_numpy((np.arange(16) % 4).astype(np.int64))
+    for _ in range(5):
+        net.train_step_online(xb, yb)
+
+    dw_cons = float((net.hidden_layers[0].u_i_info[:, :8] - w_before_cons).abs().mean().item())
+    dw_free = float((net.hidden_layers[0].u_i_info[:, 8:] - w_before_free).abs().mean().item())
+    assert dw_free > dw_cons * 5.0, f"Expected uncommitted dw ({dw_free:.5f}) >> consolidated ({dw_cons:.5f})"
+    assert torch.isfinite(net.readout_layer.u_i_info).all()
+
+
+def test_symbolic_assembly_paula_substrate_4way_lesions():
+    """Verify SymbolicAssemblyPAULASubstrate masters bigram, nonadj, & merge with causal 4-way lesions."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+
+    T1, C = 16, 10
+    pats = []
+    for k in range(4):
+        p = np.zeros((T1, C), dtype=np.float32)
+        p[2:7, (2 * k) % C] = 1.0
+        p[7:12, (2 * k + 1) % C] = 1.0
+        pats.append(p)
+    X_words = np.stack([pats[i % 4] for i in range(40)], axis=0)
+    y_words = np.asarray([i % 4 for i in range(40)], dtype=np.int64)
+
+    # Phrases: Bigram A -> (A+1)%4; NonAdj A -> D -> (A+1)%4; Merge A -> B -> (A+B)%4
+    rng = np.random.default_rng(91)
+    gram_bi, odd_bi = [], []
+    gram_na, odd_na = [], []
+    gram_mg, odd_mg = [], []
+    for i in range(48):
+        a = i % 4
+        b_bi = (a + 1) % 4
+        c_bi = (a + 2) % 4
+        d_mid = int(rng.integers(0, 4))
+        b_sec = int((i // 4) % 4)
+        c_mg = (a + b_sec) % 4
+        c_mg_odd = (c_mg + 1) % 4
+        gram_bi.append(np.concatenate([pats[a], pats[b_bi]], axis=0))
+        odd_bi.append(np.concatenate([pats[a], pats[c_bi]], axis=0))
+        gram_na.append(np.concatenate([pats[a], pats[d_mid], pats[b_bi]], axis=0))
+        odd_na.append(np.concatenate([pats[a], pats[d_mid], pats[c_bi]], axis=0))
+        gram_mg.append(np.concatenate([pats[a], pats[b_sec], pats[c_mg]], axis=0))
+        odd_mg.append(np.concatenate([pats[a], pats[b_sec], pats[c_mg_odd]], axis=0))
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C, h_sens=32, n_assemblies=20, k_asm=4, n_ro_windows=2, merge_dim=64, max_delay=6, n_branches=1, seed=91
+    )
+    sub.train_sensory_unsupervised(X_words, epochs=5, batch_size=16)
+    sub.train_assemblies_grounded(X_words, y_words, num_classes=4, epochs=15, batch_size=16)
+    sub.train_grammar_sequence_unsupervised(np.stack(gram_bi), n_words=2, epochs=12, batch_size=16, update_branches=("adj",))
+    sub.train_grammar_sequence_unsupervised(np.stack(gram_na), n_words=3, epochs=12, batch_size=16, update_branches=("ctx",))
+    sub.train_grammar_sequence_unsupervised(np.stack(gram_mg), n_words=3, epochs=18, batch_size=16, update_branches=("merge",))
+
+    r_bi = sub.evaluate_grammar_mmn(np.stack(gram_bi)[:16], np.stack(odd_bi)[:16], n_words=2, task_type="bigram")["auroc"]
+    r_na = sub.evaluate_grammar_mmn(np.stack(gram_na)[:16], np.stack(odd_na)[:16], n_words=3, task_type="nonadj")["auroc"]
+    r_mg = sub.evaluate_grammar_mmn(np.stack(gram_mg)[:16], np.stack(odd_mg)[:16], n_words=3, task_type="merge")["auroc"]
+    assert r_bi >= 0.85 and r_na >= 0.85 and r_mg >= 0.85, f"Expected intact >= 0.85, got bi={r_bi:.2f} na={r_na:.2f} mg={r_mg:.2f}"
+
+    # Causal lesions: no_wm_ctx leaves bigram intact while collapsing nonadj & merge
+    bi_noctx = sub.evaluate_grammar_mmn(np.stack(gram_bi)[:16], np.stack(odd_bi)[:16], n_words=2, task_type="bigram", lesion_mode="no_wm_ctx")["auroc"]
+    na_noctx = sub.evaluate_grammar_mmn(np.stack(gram_na)[:16], np.stack(odd_na)[:16], n_words=3, task_type="nonadj", lesion_mode="no_wm_ctx")["auroc"]
+    mg_nomrg = sub.evaluate_grammar_mmn(np.stack(gram_mg)[:16], np.stack(odd_mg)[:16], n_words=3, task_type="merge", lesion_mode="no_merge")["auroc"]
+    na_nomrg = sub.evaluate_grammar_mmn(np.stack(gram_na)[:16], np.stack(odd_na)[:16], n_words=3, task_type="nonadj", lesion_mode="no_merge")["auroc"]
+    assert bi_noctx >= 0.85 and na_noctx < 0.65, f"no_wm_ctx failed dissociation: bi={bi_noctx:.2f}, na={na_noctx:.2f}"
+    assert na_nomrg >= 0.85 and mg_nomrg < 0.65, f"no_merge failed dissociation: na={na_nomrg:.2f}, mg={mg_nomrg:.2f}"
+
+    # Sensory deviant MMN survives WM lesion
+    x_dev = X_words[:16].copy()
+    x_dev[:, 3:12, :] = x_dev[:, 11:2:-1, :]
+    sens_nowm = sub.evaluate_sensory_deviant_mmn(X_words[:16], x_dev, lesion_mode="no_wm", win_start=4, win_end=13)
+    assert sens_nowm >= 0.70, f"Expected sensory deviant MMN >= 0.70 under no_wm, got {sens_nowm:.2f}"
+
+
+

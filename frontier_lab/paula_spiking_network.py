@@ -180,6 +180,14 @@ class PAULASpikingConfig:
     beta_neuron_consol: float = 20.0
     novelty_recruit_bonus: float = 0.0
 
+    # --- Round 10 Macro-Symbolic, Homeostatic-LPL/CSDP, Disjoint-CIL, & Centered-BAC (opt-in) ---
+    lpl_mode: str = "legacy"  # "legacy" | "homeostatic_decorr"
+    lpl_unsup_only: bool = False
+    input_time_jitter: int = 0
+    input_chan_drop: float = 0.0
+    neuron_alloc_temp: float = 0.0
+    cil_ro_hid_shield: bool = False
+
 
 class OnlineEIDecorrelator:
     """Strictly online causal anti-Hebbian E-I lateral decorrelator (0% labels, 0% backprop).
@@ -460,6 +468,22 @@ class PAULASpikingLayer:
             A_br = A_br * mask_br
             G_br = G_br * mask_br
 
+        if mode == "centered_bac" and self.n_branches >= 2 and (self.n_branches % 2 == 0) and float(cfg.bac_gain) != 0.0:
+            bg = float(cfg.bac_gain)
+            A_br = V_br
+            G_br = torch.ones_like(V_br)
+            a0 = V_br[..., 0::2]
+            a1 = V_br[..., 1::2]
+            gate = torch.tanh(a1)
+            bac = bg * a0 * gate
+            g_mult = bg * float(np.sqrt(2.0))
+            G_br[..., 0::2] = torch.clamp(1.0 + g_mult * gate, min=0.1, max=3.0)
+            G_br[..., 1::2] = torch.clamp(1.0 + g_mult * a0 * (1.0 - gate * gate), min=0.1, max=3.0)
+            I_soma = V_br.sum(dim=-1) / float(np.sqrt(float(self.n_branches))) + bac.sum(dim=-1) / float(
+                np.sqrt(float(self.n_branches // 2))
+            )
+            return I_soma, G_br, A_br
+
         if mode == "bac_coincidence" and self.n_branches >= 2 and (self.n_branches % 2 == 0) and float(cfg.bac_gain) != 0.0:
             bg = float(cfg.bac_gain)
             a0_p = A_br[..., 0::2]
@@ -675,6 +699,28 @@ class PAULASpikingLayer:
             p_rel = float(cfg.p_release)
             rel_mask = (torch.rand_like(X) < p_rel).to(torch.float32) / max(1e-4, p_rel)
             X = X * rel_mask
+
+        if training and int(cfg.input_time_jitter) > 0 and X.shape[1] > 4:
+            j_lim = int(cfg.input_time_jitter)
+            B_j, T_j, _ = X.shape
+            shifts = torch.randint(-j_lim, j_lim + 1, (B_j,), device=X.device)
+            X_jit = torch.zeros_like(X)
+            for sv in range(-j_lim, j_lim + 1):
+                m_s = shifts == sv
+                if not m_s.any():
+                    continue
+                if sv == 0:
+                    X_jit[m_s] = X[m_s]
+                elif 0 < sv < T_j:
+                    X_jit[m_s, sv:, :] = X[m_s, : T_j - sv, :]
+                elif sv < 0 and (-sv) < T_j:
+                    X_jit[m_s, : T_j + sv, :] = X[m_s, -sv:, :]
+            X = X_jit
+
+        if training and 0.0 < float(cfg.input_chan_drop) < 1.0:
+            p_cd = float(cfg.input_chan_drop)
+            keep_c = (torch.rand((X.shape[0], 1, self.in_dim), device=X.device) >= p_cd).to(torch.float32)
+            X = X * (keep_c / max(0.1, 1.0 - p_cd))
 
         if self._dirty_bins or self._w_bin is None:
             self._rebuild_delay_bins()
@@ -1054,6 +1100,7 @@ class PAULASpikingLayer:
         lr_d: float = 0.0,
         lr_rec: Optional[float] = None,
         clamp_nonneg: bool = False,
+        is_unsupervised: bool = False,
     ) -> float:
         """Fast O(D_max) flat-matmul time-resolved PAULA plasticity (zero [B, in_dim, out_dim] alloc).
 
@@ -1066,9 +1113,9 @@ class PAULASpikingLayer:
 
         # Local Self-Supervised Slowness + Anti-Hebbian Variance/Decorrelation (Halvagal & Zenke LPL)
         o_seq = trace_dict.get("O_seq")
-        if float(cfg.lpl_aux_weight) > 0.0 and o_seq is not None and T > 1:
+        run_lpl = float(cfg.lpl_aux_weight) > 0.0 and o_seq is not None and T > 1 and (not cfg.lpl_unsup_only or is_unsupervised)
+        if run_lpl:
             z_slow = DeepPAULAPredictiveSubstrate._causal_trace(o_seq, 0.85)
-            e_slow = (z_slow[:, :-1, :] - o_seq[:, 1:, :]).permute(1, 0, 2)
             r_b = o_seq.mean(dim=1)
             b_mu = r_b.mean(dim=0)
             b_var = r_b.var(dim=0, unbiased=False) + 1e-4 if B > 1 else torch.ones_like(b_mu)
@@ -1079,18 +1126,39 @@ class PAULASpikingLayer:
             else:
                 self.lpl_mu.mul_(0.96).add_(0.04 * b_mu)
                 self.lpl_var.mul_(0.96).add_(0.04 * b_var)
-            if B > 1:
-                zc = r_b - self.lpl_mu.unsqueeze(0)
-                eye_d = torch.eye(self.out_dim, dtype=torch.float32, device=self.device)
-                cov_off = ((zc.T @ zc) / float(B)) * (1.0 - eye_d)
-                m_dec = -(zc @ cov_off)
-                m_var = (r_b - r_b.mean(dim=0, keepdim=True)) * (0.04 / (self.lpl_var.unsqueeze(0) + 0.01))
-                m_lpl = e_slow + (0.35 * m_var + float(cfg.lpl_decorr_weight) * m_dec).unsqueeze(0)
+
+            if cfg.lpl_mode == "homeostatic_decorr":
+                z_c = z_slow - r_b.unsqueeze(1)
+                o_c = o_seq - r_b.unsqueeze(1)
+                e_slow = (z_c[:, :-1, :] - o_c[:, 1:, :]).permute(1, 0, 2)
+                r_tgt = min(float(cfg.f_target), 4.5 / float(max(10, T)))
+                m_rate = r_tgt - r_b
+                if B > 1:
+                    zc = (r_b - self.lpl_mu.unsqueeze(0)) / (torch.sqrt(self.lpl_var.unsqueeze(0)) + 0.05)
+                    eye_d = torch.eye(self.out_dim, dtype=torch.float32, device=self.device)
+                    cov_off = ((zc.T @ zc) / float(B)) * (1.0 - eye_d)
+                    m_dec = torch.clamp(-(zc @ cov_off), -3.0, 3.0)
+                    m_lpl = e_slow + (1.2 * m_rate + 1.5 * float(cfg.lpl_decorr_weight) * m_dec).unsqueeze(0)
+                else:
+                    m_lpl = e_slow + (1.2 * m_rate).unsqueeze(0)
+                rms_lpl = torch.sqrt(torch.mean(m_lpl * m_lpl)) + 1e-8
+                rms_task = float(torch.sqrt(torch.mean(mod_seq * mod_seq)).item())
+                tgt_rms = min(rms_task if rms_task > 1e-6 else 0.25, 0.35)
             else:
-                m_lpl = e_slow
-            rms_lpl = torch.sqrt(torch.mean(m_lpl * m_lpl)) + 1e-8
-            rms_task = float(torch.sqrt(torch.mean(mod_seq * mod_seq)).item())
-            tgt_rms = rms_task if rms_task > 1e-6 else 0.25
+                e_slow = (z_slow[:, :-1, :] - o_seq[:, 1:, :]).permute(1, 0, 2)
+                if B > 1:
+                    zc = r_b - self.lpl_mu.unsqueeze(0)
+                    eye_d = torch.eye(self.out_dim, dtype=torch.float32, device=self.device)
+                    cov_off = ((zc.T @ zc) / float(B)) * (1.0 - eye_d)
+                    m_dec = -(zc @ cov_off)
+                    m_var = (r_b - r_b.mean(dim=0, keepdim=True)) * (0.04 / (self.lpl_var.unsqueeze(0) + 0.01))
+                    m_lpl = e_slow + (0.35 * m_var + float(cfg.lpl_decorr_weight) * m_dec).unsqueeze(0)
+                else:
+                    m_lpl = e_slow
+                rms_lpl = torch.sqrt(torch.mean(m_lpl * m_lpl)) + 1e-8
+                rms_task = float(torch.sqrt(torch.mean(mod_seq * mod_seq)).item())
+                tgt_rms = rms_task if rms_task > 1e-6 else 0.25
+
             mod_seq = mod_seq.clone()
             mod_seq[:-1] = mod_seq[:-1] + float(cfg.lpl_aux_weight) * m_lpl * (tgt_rms / rms_lpl)
 
@@ -1114,7 +1182,16 @@ class PAULASpikingLayer:
         wd_neuron_mult: Optional[torch.Tensor] = None
         if cfg.neuron_consolidation:
             n_shield = 1.0 / torch.pow(1.0 + float(cfg.beta_neuron_consol) * torch.clamp(self.u_neuron_plast, min=0.0), 2)
-            mod_psi = mod_psi * n_shield.view(1, 1, self.out_dim)
+            if float(cfg.neuron_alloc_temp) > 0.0:
+                alloc_n = torch.clamp(
+                    torch.softmax(-float(cfg.neuron_alloc_temp) * torch.clamp(self.u_neuron_plast, min=0.0), dim=0)
+                    * float(self.out_dim),
+                    min=0.05,
+                    max=4.0,
+                )
+                mod_psi = mod_psi * (n_shield * alloc_n).view(1, 1, self.out_dim)
+            else:
+                mod_psi = mod_psi * n_shield.view(1, 1, self.out_dim)
             wd_n = (n_shield * n_shield).repeat_interleave(self.n_branches) if self.n_branches > 1 else (n_shield * n_shield)
             wd_neuron_mult = wd_n.unsqueeze(0)
             if o_seq is not None:
@@ -1650,6 +1727,14 @@ class PAULASpikingNetwork:
             if cfg.metaplastic_consolidation:
                 if cfg.cil_mode:
                     imp_ro = (torch.abs(ro_feat).T @ y_oh) / float(B)
+                    if cfg.cil_ro_hid_shield and self.hidden_layers:
+                        u_hid = torch.clamp(self.hidden_layers[-1].u_neuron_plast, min=0.0)
+                        if u_hid.numel() * max(1, self.n_ro_windows) == ro_feat.shape[1]:
+                            u_tiled = u_hid.repeat(max(1, self.n_ro_windows))
+                            u_norm = torch.clamp(u_tiled / 10.0, max=1.0)
+                            seen_c = (self.readout_layer.u_i_plast.mean(dim=0) > 0.05).to(torch.float32)
+                            old_seen_c = seen_c * torch.clamp(1.0 - y_oh.mean(dim=0), min=0.0, max=1.0)
+                            imp_ro = imp_ro + 0.25 * (torch.abs(ro_feat).mean(dim=0) * u_norm).unsqueeze(1) * old_seen_c.unsqueeze(0)
                 else:
                     imp_ro = (torch.abs(ro_feat).T @ torch.relu(delta_ro)) / float(B)
             else:
@@ -1753,6 +1838,7 @@ class PAULASpikingNetwork:
                             wd=float(self.cfg.rh_decay),
                             lr_d=float(self.cfg.eta_delay) * float(lr_scale),
                             lr_rec=float(self.cfg.eta_rec) * float(lr_scale),
+                            is_unsupervised=True,
                         )
                         grad_p = (z_prev.reshape(-1, lyr.out_dim).T @ e_aux.reshape(-1, lyr.in_dim)) / float(max(1, (T_len - 1) * B_cur))
                         if self.cfg.local_rms_norm and lyr.v_pred_aux is not None:
@@ -1773,6 +1859,121 @@ class PAULASpikingNetwork:
             for lyr, sm in zip(self.hidden_layers, saved_meta):
                 lyr.cfg.metaplastic_consolidation = sm
         return mse_last
+
+    @torch.no_grad()
+    def pretrain_csdp_unsupervised(
+        self,
+        X_np: np.ndarray,
+        *,
+        epochs: int = 6,
+        batch_size: int = 64,
+        lr_scale: float = 1.0,
+        jitter: int = 3,
+        chan_drop: float = 0.15,
+        kwta_frac: float = 0.25,
+        seed: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """Pure 0%-label EchoSpike/CSDP local temporal-view contrastive + slowness + decorr pretraining."""
+        if not self.hidden_layers:
+            return {"mean_spikes": 0.0, "view_cos": 0.0}
+        x_t = torch.from_numpy(np.asarray(X_np, dtype=np.float32))
+        rng = np.random.default_rng(self.seed + 909 if seed is None else int(seed))
+        saved_meta = [lyr.cfg.metaplastic_consolidation for lyr in self.hidden_layers]
+        for lyr in self.hidden_layers:
+            lyr.cfg.metaplastic_consolidation = False
+
+        def _perturb_view(xb: torch.Tensor) -> torch.Tensor:
+            Bv, Tv, Cv = xb.shape
+            out_v = xb
+            if jitter > 0 and Tv > 4:
+                sh = torch.from_numpy(rng.integers(-jitter, jitter + 1, size=Bv)).to(xb.device)
+                xj = torch.zeros_like(out_v)
+                for sv in range(-jitter, jitter + 1):
+                    ms = sh == sv
+                    if not ms.any():
+                        continue
+                    if sv == 0:
+                        xj[ms] = out_v[ms]
+                    elif 0 < sv < Tv:
+                        xj[ms, sv:, :] = out_v[ms, : Tv - sv, :]
+                    elif sv < 0 and (-sv) < Tv:
+                        xj[ms, : Tv + sv, :] = out_v[ms, -sv:, :]
+                out_v = xj
+            if 0.0 < chan_drop < 1.0:
+                km = (torch.from_numpy(rng.random((Bv, 1, Cv))).to(xb.device) >= float(chan_drop)).to(torch.float32)
+                out_v = out_v * (km / max(0.1, 1.0 - float(chan_drop)))
+            return out_v
+
+        sp_hist, vcos_hist = [], []
+        n = len(x_t)
+        try:
+            for ep in range(epochs):
+                lrs = float(lr_scale) * (0.35 + 0.65 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, epochs)))))
+                perm = rng.permutation(n)
+                for s0 in range(0, n, batch_size):
+                    xb_cpu = x_t[perm[s0 : s0 + batch_size]]
+                    B_cur, T_len, _ = xb_cpu.shape
+                    if T_len < 2:
+                        continue
+                    cur1 = _perturb_view(xb_cpu.to(self.device))
+                    cur2 = _perturb_view(xb_cpu.to(self.device))
+                    for lyr in self.hidden_layers:
+                        out1 = lyr.forward_sequence(cur1, record_traces=True, update_homeo_f_avg=True, training=True)
+                        out2 = lyr.forward_sequence(cur2, record_traces=False, update_homeo_f_avg=False, training=True)
+                        o1, o2 = out1["O_seq"], out2["O_seq"]
+                        sp_hist.append(float(out1["mean_spikes"]))
+                        r1 = o1.mean(dim=1)
+                        r2 = o2.mean(dim=1)
+                        r1_n = F.normalize(r1, dim=1, eps=1e-6)
+                        r2_n = F.normalize(r2, dim=1, eps=1e-6)
+                        vcos_hist.append(float((r1_n * r2_n).sum(dim=1).mean().item()))
+
+                        r_tgt = min(float(lyr.cfg.f_target), 4.5 / float(max(10, T_len)))
+                        m_pos = (r2 - r1) - (r2 - r1).mean(dim=0, keepdim=True)
+                        m_rate = r_tgt - r1
+
+                        b_mu = r1.mean(dim=0)
+                        b_var = r1.var(dim=0, unbiased=False) + 1e-4 if B_cur > 1 else torch.ones_like(b_mu)
+                        if not lyr._lpl_init:
+                            lyr.lpl_mu.copy_(b_mu)
+                            lyr.lpl_var.copy_(b_var)
+                            lyr._lpl_init = True
+                        else:
+                            lyr.lpl_mu.mul_(0.95).add_(0.05 * b_mu)
+                            lyr.lpl_var.mul_(0.95).add_(0.05 * b_var)
+                        if B_cur > 1:
+                            zc = (r1 - lyr.lpl_mu.unsqueeze(0)) / (torch.sqrt(lyr.lpl_var.unsqueeze(0)) + 0.05)
+                            eye_d = torch.eye(lyr.out_dim, dtype=torch.float32, device=self.device)
+                            cov_off = ((zc.T @ zc) / float(B_cur)) * (1.0 - eye_d)
+                            m_dec = torch.clamp(-(zc @ cov_off), -3.0, 3.0)
+                        else:
+                            m_dec = 0.0
+
+                        z_slow = DeepPAULAPredictiveSubstrate._causal_trace(o1, 0.85)
+                        e_slow = ((z_slow - r1.unsqueeze(1))[:, :-1, :] - (o1 - r1.unsqueeze(1))[:, 1:, :]).permute(1, 0, 2)
+                        m_batch = 1.0 * m_pos + 1.5 * m_rate + 0.45 * m_dec
+                        mod_seq = torch.zeros((T_len, B_cur, lyr.out_dim), dtype=torch.float32, device=self.device)
+                        mod_seq += m_batch.unsqueeze(0)
+                        mod_seq[:-1] += 0.35 * e_slow
+                        rms_m = torch.sqrt(torch.mean(mod_seq * mod_seq)) + 1e-8
+                        mod_seq = mod_seq * (0.18 / rms_m)
+                        lyr.update_from_mod_seq(
+                            out1,
+                            mod_seq,
+                            lr_w=float(self.cfg.eta_post) * lrs,
+                            wd=float(self.cfg.rh_decay),
+                            lr_d=float(self.cfg.eta_delay) * lrs,
+                            lr_rec=float(self.cfg.eta_rec) * lrs,
+                            is_unsupervised=False,
+                        )
+                        cur1, cur2 = o1, o2
+        finally:
+            for lyr, sm in zip(self.hidden_layers, saved_meta):
+                lyr.cfg.metaplastic_consolidation = sm
+        return {
+            "mean_spikes": float(np.mean(sp_hist)) if sp_hist else 0.0,
+            "view_cos": float(np.mean(vcos_hist)) if vcos_hist else 0.0,
+        }
 
     @torch.no_grad()
     def predict_scores(self, X_np: np.ndarray, batch_size: int = 32) -> np.ndarray:
@@ -3497,6 +3698,20 @@ class CrossModalPAULASubstrate:
         return np.concatenate(ea_list, axis=0), np.concatenate(ev_list, axis=0)
 
     @torch.no_grad()
+    def embed_audio_only(self, Xa_np: np.ndarray, batch_size: int = 32, n_windows: int = 4) -> np.ndarray:
+        """Extract unimodal audio-only slow hub representations (0% visual input at inference)."""
+        xa = torch.from_numpy(np.asarray(Xa_np, dtype=np.float32))
+        ea_list = []
+        for s0 in range(0, len(xa), batch_size):
+            xab = xa[s0 : s0 + batch_size].to(self.device)
+            zh_a, _, _ = self._hub_from_single_or_both(xab, None)
+            ca = torch.chunk(self._hub_slow(zh_a), n_windows, dim=1)
+            va = torch.cat([c.mean(dim=1) for c in ca], dim=1)
+            va = va - va.mean(dim=1, keepdim=True)
+            ea_list.append(va.cpu().numpy().astype(np.float32))
+        return np.concatenate(ea_list, axis=0)
+
+    @torch.no_grad()
     def evaluate_cocktail_party_denoising(
         self,
         Xa_np: np.ndarray,
@@ -3557,5 +3772,637 @@ class CrossModalPAULASubstrate:
                 "incongruent_vis_masked_cos": float(np.mean(c_inco)),
             }
         return out
+
+
+class SymbolicAssemblyPAULASubstrate:
+    """3-Stage Macro-Architectural PAULA+ALERM Circuit for Symbolic Grammar & Working Memory.
+
+    100% PAULA+ALERM faithful (0% backprop, 0% autograd, 0% external classifiers):
+      - Stage 1 (L_sens): Multi-branch spiking sensory cortex OR 0%-label audio-only
+        CrossModalPAULASubstrate pathway + local E_dir sensory predictive head.
+      - Stage 2 (L_sym): Competitive sparse k-WTA Cell-Assembly Discretization Layer (cap),
+        collapsing continuous speaker-varying acoustics into discrete symbol attractors.
+      - Stage 3 (L_wm + L_merge + L_gram): Dual-slot Working-Memory Attractor (WM_fast,
+        persistent WM_ctx) + bilinear Conjunctive Merge Pool (M_bind) + local ALERM
+        transition matrices predicting upcoming discrete symbol assemblies across word boundaries.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        *,
+        h_sens: int = 384,
+        n_assemblies: int = 40,
+        k_asm: int = 4,
+        n_ro_windows: int = 4,
+        crossmodal_hub: Optional[CrossModalPAULASubstrate] = None,
+        merge_dim: int = 256,
+        tau_asm: float = 0.20,
+        eta_sens: float = 0.015,
+        eta_sym: float = 0.04,
+        eta_trans: float = 0.06,
+        max_delay: int = 24,
+        n_branches: int = 2,
+        seed: int = 11,
+        device: Optional[torch.device] = None,
+    ):
+        self.in_dim = int(in_dim)
+        self.h_sens = int(h_sens)
+        self.n_assemblies = int(n_assemblies)
+        self.k_asm = max(1, min(int(k_asm), int(n_assemblies)))
+        self.n_ro_windows = max(1, int(n_ro_windows))
+        self.crossmodal_hub = crossmodal_hub
+        self.merge_dim = int(merge_dim)
+        self.tau_asm = float(tau_asm)
+        self.eta_sens = float(eta_sens)
+        self.eta_sym = float(eta_sym)
+        self.eta_trans = float(eta_trans)
+        self.seed = int(seed)
+        self.device = device if device is not None else torch.device("cpu")
+        self.rng = np.random.default_rng(self.seed)
+
+        # Stage 1: Sensory Spiking Layer + local acoustic predictor (used when crossmodal_hub is None)
+        if self.crossmodal_hub is None:
+            dec_vec = (0.0, 0.45) if n_branches == 2 else None
+            self.sens_cfg = PAULASpikingConfig(
+                delta_decay=0.95,
+                heterogeneous_decay=True,
+                decay_min=0.80,
+                decay_max=0.97,
+                gamma_e=0.85,
+                lambda_param=10.0,
+                r_base=0.35,
+                b_base=0.80,
+                c=4,
+                max_delay=int(max_delay),
+                homeostatic_r=True,
+                f_target=0.10,
+                k_homeo=1.6,
+                ei_shunting=True,
+                g_shunt=1.6,
+                beta_inh=0.55,
+                w_lat_inh=0.15,
+                sfa_enabled=True,
+                sfa_inc=0.25,
+                sfa_decay=0.90,
+                psi_width=0.70,
+                psi_spike_boost=1.0,
+                eligibility_traces=True,
+                delay_elig_mode="spike_age",
+                retrograde_credit="aligned_retro",
+                plastic_delays=True,
+                local_rms_norm=True,
+                rms_eps=1e-3,
+                heterogeneous_lambda=True,
+                recurrent_ei=True,
+                rec_density=0.25,
+                rec_radius=0.75,
+                n_ro_windows=self.n_ro_windows,
+                n_branches=int(n_branches),
+                dendritic_nonlin="bipolar_nmda" if n_branches > 1 else "none",
+                dendritic_decay=0.30 if n_branches > 1 else 0.0,
+                dendritic_decay_vec=dec_vec,
+                nmda_bipolar_kappa=0.60,
+                eta_post=float(eta_sens),
+                eta_delay=0.05,
+                eta_rec=0.010,
+                rh_decay=0.05,
+                use_rust_kernel=True,
+            )
+            self.sens_layer: Optional[PAULASpikingLayer] = PAULASpikingLayer(
+                self.in_dim,
+                self.h_sens,
+                cfg=self.sens_cfg,
+                init_scale=4.0,
+                seed=self.seed,
+                device=self.device,
+            )
+            self.feat_sens_dim = self.h_sens * self.n_ro_windows
+            g_sp = torch.Generator(device="cpu").manual_seed(self.seed + 101)
+            self.W_sens_pred = torch.zeros((self.h_sens, self.in_dim), dtype=torch.float32, device=self.device)
+            self.v_sens_pred = torch.zeros((self.h_sens, self.in_dim), dtype=torch.float32, device=self.device)
+            r_sp = torch.randn((self.h_sens, self.in_dim), generator=g_sp, dtype=torch.float32)
+            r_sp = r_sp / (r_sp.norm(dim=0, keepdim=True) + 1e-8) * float(np.sqrt(float(self.in_dim) / max(1, self.h_sens)))
+            self.R_sens_pred = r_sp.to(self.device)
+        else:
+            self.sens_layer = None
+            self.W_sens_pred = None
+            self.v_sens_pred = None
+            self.R_sens_pred = None
+            self.feat_sens_dim = int(self.crossmodal_hub.hub_dim) * self.n_ro_windows
+
+        # Stage 2: Competitive k-WTA Cell-Assembly Discretization Layer
+        g_sym = torch.Generator(device="cpu").manual_seed(self.seed + 202)
+        w_init = torch.randn((self.feat_sens_dim, self.n_assemblies), generator=g_sym, dtype=torch.float32)
+        w_init = F.normalize(w_init, dim=0, eps=1e-6)
+        self.W_sym = w_init.to(self.device)
+        self.v_sym = torch.zeros((self.feat_sens_dim, self.n_assemblies), dtype=torch.float32, device=self.device)
+        self.r_sym = torch.zeros((self.n_assemblies,), dtype=torch.float32, device=self.device)
+        self.F_sym = torch.full(
+            (self.n_assemblies,),
+            float(self.k_asm) / float(self.n_assemblies),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        r_ss = torch.randn((self.feat_sens_dim, self.n_assemblies), generator=g_sym, dtype=torch.float32)
+        r_ss = F.normalize(r_ss, dim=0, eps=1e-6) * float(np.sqrt(float(self.n_assemblies) / max(1, self.feat_sens_dim)))
+        self.R_sym_sens = r_ss.to(self.device)
+        self._sym_seeded: bool = False
+
+        # Stage 3: Dual-Slot Working Memory + Conjunctive Merge Pool + Transition Matrix
+        g_mrg = torch.Generator(device="cpu").manual_seed(self.seed + 303)
+        p_ctx = torch.randn((self.n_assemblies, self.merge_dim), generator=g_mrg, dtype=torch.float32) / float(
+            np.sqrt(max(1, self.n_assemblies))
+        )
+        p_fast = torch.randn((self.n_assemblies, self.merge_dim), generator=g_mrg, dtype=torch.float32) / float(
+            np.sqrt(max(1, self.n_assemblies))
+        )
+        self.P_ctx = p_ctx.to(self.device)
+        self.P_fast = p_fast.to(self.device)
+
+        self.W_trans_adj = torch.zeros((self.n_assemblies, self.n_assemblies), dtype=torch.float32, device=self.device)
+        self.v_trans_adj = torch.zeros((self.n_assemblies, self.n_assemblies), dtype=torch.float32, device=self.device)
+        self.W_trans_ctx = torch.zeros((self.n_assemblies, self.n_assemblies), dtype=torch.float32, device=self.device)
+        self.v_trans_ctx = torch.zeros((self.n_assemblies, self.n_assemblies), dtype=torch.float32, device=self.device)
+        self.W_trans_merge = torch.zeros((self.merge_dim, self.n_assemblies), dtype=torch.float32, device=self.device)
+        self.v_trans_merge = torch.zeros((self.merge_dim, self.n_assemblies), dtype=torch.float32, device=self.device)
+
+    @staticmethod
+    def _binary_auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
+        p = np.asarray(pos_scores, dtype=np.float64).ravel()
+        n = np.asarray(neg_scores, dtype=np.float64).ravel()
+        if p.size == 0 or n.size == 0:
+            return 0.5
+        all_v = np.concatenate([p, n])
+        order = np.argsort(all_v, kind="mergesort")
+        ranks = np.empty_like(all_v, dtype=np.float64)
+        sorted_v = all_v[order]
+        i = 0
+        total = len(all_v)
+        while i < total:
+            j = i + 1
+            while j < total and sorted_v[j] == sorted_v[i]:
+                j += 1
+            avg_rank = 0.5 * (i + 1 + j)
+            ranks[order[i:j]] = avg_rank
+            i = j
+        np_cnt = float(p.size)
+        nn_cnt = float(n.size)
+        auc = (ranks[: p.size].sum() - np_cnt * (np_cnt + 1.0) * 0.5) / max(1.0, np_cnt * nn_cnt)
+        return float(auc)
+
+    @staticmethod
+    def segment_word_chunks(X_seq: np.ndarray, n_words: int, *, mode: str = "fixed") -> List[np.ndarray]:
+        """Split [N, T, C] continuous phrase stream into `n_words` fixed-width chunks (0% oracle labels)."""
+        x = np.asarray(X_seq, dtype=np.float32)
+        N, T, C = x.shape
+        if n_words <= 1:
+            return [x]
+        if mode == "fixed":
+            t_w = T // n_words
+            return [x[:, w * t_w : (w + 1) * t_w, :] for w in range(n_words)]
+        if mode != "causal_energy":
+            raise ValueError(f"Unknown boundary mode: {mode}")
+
+        t_w = T // n_words
+        chunks = [np.zeros((N, t_w, C), dtype=np.float32) for _ in range(n_words)]
+        energy = x.sum(axis=2)  # [N, T]
+        for i in range(N):
+            # Causal smoothed acoustic envelope
+            env = np.zeros(T, dtype=np.float32)
+            s = 0.0
+            for t in range(T):
+                s = 0.70 * s + 0.30 * float(energy[i, t])
+                env[t] = s
+            cuts = [0]
+            min_gap = max(8, t_w // 2)
+            for w in range(n_words - 1):
+                nom = int(round((w + 1) * T / float(n_words)))
+                lo = max(cuts[-1] + min_gap, int(round((w + 0.65) * T / float(n_words))))
+                hi = min(T - (n_words - 1 - w) * min_gap, int(round((w + 1.35) * T / float(n_words))))
+                if lo >= hi:
+                    c_pt = max(cuts[-1] + 1, min(T - 1, nom))
+                else:
+                    sub = env[lo : hi + 1]
+                    # Bias gently toward valley and nominal boundary
+                    pos = np.arange(lo, hi + 1, dtype=np.float32)
+                    score = sub + 0.02 * np.abs(pos - float(nom)) * max(1e-3, float(sub.std()))
+                    c_pt = int(lo + int(np.argmin(score)))
+                cuts.append(c_pt)
+            cuts.append(T)
+            for w in range(n_words):
+                seg = x[i, cuts[w] : cuts[w + 1], :]
+                L_seg = min(t_w, len(seg))
+                if L_seg > 0:
+                    chunks[w][i, :L_seg, :] = seg[:L_seg]
+        return chunks
+
+    @torch.no_grad()
+    def _extract_sens_feat_tensor(self, X_chunk: torch.Tensor, *, training: bool = False) -> Tuple[torch.Tensor, Optional[Dict[str, Any]]]:
+        xb = X_chunk.to(device=self.device, dtype=torch.float32)
+        if self.crossmodal_hub is not None:
+            zh_a, _, _ = self.crossmodal_hub._hub_from_single_or_both(xb, None)
+            ca = torch.chunk(self.crossmodal_hub._hub_slow(zh_a), self.n_ro_windows, dim=1)
+            va = torch.cat([c.mean(dim=1) for c in ca], dim=1)
+            va = va - va.mean(dim=1, keepdim=True)
+            return F.normalize(va, dim=1, eps=1e-6), None
+
+        assert self.sens_layer is not None
+        out = self.sens_layer.forward_sequence(
+            xb,
+            record_traces=training,
+            update_homeo_f_avg=training,
+            training=training,
+        )
+        o_seq = out["O_seq"]
+        chunks = torch.chunk(o_seq, self.n_ro_windows, dim=1) if o_seq.shape[1] >= self.n_ro_windows else [o_seq]
+        feat_raw = torch.cat([ch.mean(dim=1) for ch in chunks], dim=1)
+        if feat_raw.shape[1] != self.feat_sens_dim:
+            pad = self.feat_sens_dim - feat_raw.shape[1]
+            if pad > 0:
+                feat_raw = F.pad(feat_raw, (0, pad))
+            else:
+                feat_raw = feat_raw[:, : self.feat_sens_dim]
+        return F.normalize(feat_raw, dim=1, eps=1e-6), out
+
+    @torch.no_grad()
+    def train_sensory_unsupervised(
+        self,
+        X_words: np.ndarray,
+        *,
+        epochs: int = 6,
+        batch_size: int = 32,
+        lr_scale: float = 1.0,
+        seed: Optional[int] = None,
+    ) -> float:
+        """Train Stage-1 sensory layer purely via local E_dir next-tick prediction (0% labels)."""
+        if self.sens_layer is None or self.W_sens_pred is None or self.R_sens_pred is None:
+            return 0.0
+        x_t = torch.from_numpy(np.asarray(X_words, dtype=np.float32))
+        rng = np.random.default_rng(self.seed + 41 if seed is None else int(seed))
+        mse_last = 0.0
+        for ep in range(epochs):
+            lrs = float(lr_scale) * (0.35 + 0.65 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, epochs)))))
+            perm = rng.permutation(len(x_t))
+            mses = []
+            for s0 in range(0, len(x_t), batch_size):
+                xb = x_t[perm[s0 : s0 + batch_size]].to(self.device)
+                B_cur, T_len, _ = xb.shape
+                if T_len < 2:
+                    continue
+                out = self.sens_layer.forward_sequence(xb, record_traces=True, update_homeo_f_avg=True, training=True)
+                o_s = out["O_seq"]
+                z_s = DeepPAULAPredictiveSubstrate._causal_trace(o_s, 0.50)
+                zp = z_s[:, :-1, :]
+                e_dir = xb[:, 1:, :] - (zp @ self.W_sens_pred)
+                mses.append(float((e_dir * e_dir).mean().item()))
+
+                mod_seq = torch.zeros((T_len, B_cur, self.h_sens), dtype=torch.float32, device=self.device)
+                mod_seq[:-1] = (e_dir @ self.R_sens_pred.T).permute(1, 0, 2)
+                self.sens_layer.update_from_mod_seq(
+                    out,
+                    mod_seq,
+                    lr_w=self.eta_sens * lrs,
+                    wd=float(self.sens_cfg.rh_decay),
+                    lr_d=0.05 * lrs,
+                    lr_rec=0.010 * lrs,
+                    is_unsupervised=True,
+                )
+                gp = (zp.reshape(-1, self.h_sens).T @ e_dir.reshape(-1, self.in_dim)) / float(max(1, (T_len - 1) * B_cur))
+                self.v_sens_pred = 0.90 * self.v_sens_pred + 0.10 * (gp * gp)
+                self.W_sens_pred = torch.clamp(
+                    self.W_sens_pred + 0.02 * lrs * (gp / (torch.sqrt(self.v_sens_pred) + 1e-3) - 0.002 * self.W_sens_pred),
+                    -10.0,
+                    10.0,
+                )
+            if mses:
+                mse_last = float(np.mean(mses))
+        return mse_last
+
+    @torch.no_grad()
+    def discretize_feats(self, feats_n: torch.Tensor, *, lesion_mode: Optional[str] = None) -> torch.Tensor:
+        """Stage-2 Assembly Calculus cap: collapse continuous features into k-WTA discrete symbol attractors."""
+        if lesion_mode == "no_discretize":
+            return F.normalize(feats_n @ self.W_sym, dim=1, eps=1e-6)
+        logits = (feats_n @ self.W_sym) - self.r_sym.unsqueeze(0)
+        vals, idx = torch.topk(logits, k=self.k_asm, dim=1, largest=True)
+        w_top = torch.softmax(vals / max(1e-3, self.tau_asm), dim=1)
+        S_asm = torch.zeros_like(logits)
+        S_asm.scatter_(1, idx, w_top)
+        return F.normalize(S_asm, dim=1, eps=1e-6)
+
+    @torch.no_grad()
+    def train_assemblies_unsupervised(
+        self,
+        X_words: np.ndarray,
+        *,
+        epochs: int = 8,
+        batch_size: int = 64,
+        jitter: int = 2,
+        seed: Optional[int] = None,
+    ) -> None:
+        """Pure 0%-label Stage-2 Oja-Hebbian competitive cell-assembly formation with view invariance."""
+        x_t = torch.from_numpy(np.asarray(X_words, dtype=np.float32))
+        rng = np.random.default_rng(self.seed + 505 if seed is None else int(seed))
+        # Initialize assembly prototypes on real feature manifold so zero assemblies start dead
+        if not self._sym_seeded and len(x_t) >= self.n_assemblies:
+            pick = rng.choice(len(x_t), size=self.n_assemblies, replace=False)
+            f_init, _ = self._extract_sens_feat_tensor(x_t[pick], training=False)
+            self.W_sym.copy_(f_init.T)
+            self._sym_seeded = True
+
+        n = len(x_t)
+        target_freq = float(self.k_asm) / float(self.n_assemblies)
+        for ep in range(epochs):
+            lrs = 0.30 + 0.70 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, epochs))))
+            perm = rng.permutation(n)
+            for s0 in range(0, n, batch_size):
+                xb = x_t[perm[s0 : s0 + batch_size]].to(self.device)
+                Bv, Tv, _ = xb.shape
+                if jitter > 0 and Tv > 4:
+                    sh1 = torch.from_numpy(rng.integers(-jitter, jitter + 1, size=Bv)).to(self.device)
+                    sh2 = torch.from_numpy(rng.integers(-jitter, jitter + 1, size=Bv)).to(self.device)
+                    xv1 = torch.zeros_like(xb)
+                    xv2 = torch.zeros_like(xb)
+                    for sv in range(-jitter, jitter + 1):
+                        for sh, xout in ((sh1, xv1), (sh2, xv2)):
+                            ms = sh == sv
+                            if not ms.any():
+                                continue
+                            if sv == 0:
+                                xout[ms] = xb[ms]
+                            elif 0 < sv < Tv:
+                                xout[ms, sv:, :] = xb[ms, : Tv - sv, :]
+                            elif sv < 0 and (-sv) < Tv:
+                                xout[ms, : Tv + sv, :] = xb[ms, -sv:, :]
+                    f1, _ = self._extract_sens_feat_tensor(xv1, training=False)
+                    f2, _ = self._extract_sens_feat_tensor(xv2, training=False)
+                    fc = F.normalize(0.5 * (f1 + f2), dim=1, eps=1e-6)
+                else:
+                    f1, _ = self._extract_sens_feat_tensor(xb, training=False)
+                    fc = f1
+                logits = (fc @ self.W_sym) - self.r_sym.unsqueeze(0)
+                vals, idx = torch.topk(logits, k=self.k_asm, dim=1, largest=True)
+                w_top = torch.softmax(vals / max(1e-3, self.tau_asm), dim=1)
+                Y_win = torch.zeros_like(logits).scatter_(1, idx, w_top)
+                dW = self.eta_sym * lrs * ((fc.T @ Y_win) - self.W_sym * (Y_win * logits).sum(dim=0, keepdim=True)) / float(max(1, Bv))
+                self.W_sym = F.normalize(self.W_sym + dW, dim=0, eps=1e-6)
+
+                win_freq = (Y_win > 0).to(torch.float32).mean(dim=0)
+                self.F_sym = 0.90 * self.F_sym + 0.10 * win_freq
+                self.r_sym = torch.clamp(self.r_sym + 0.15 * (self.F_sym - target_freq), -1.5, 1.5)
+        # Clear firing-rate homeostatic bias after prototypes cover the manifold cleanly
+        self.r_sym = 0.5 * self.r_sym
+
+    @torch.no_grad()
+    def train_assemblies_grounded(
+        self,
+        X_words: np.ndarray,
+        y_words: np.ndarray,
+        *,
+        num_classes: int = 10,
+        epochs: int = 12,
+        batch_size: int = 64,
+        seed: Optional[int] = None,
+    ) -> None:
+        """Train Stage-1 sensory cortex + Stage-2 assembly dictionary via online PAULA on isolated words (0% grammar labels)."""
+        x_t = torch.from_numpy(np.asarray(X_words, dtype=np.float32))
+        y_t = torch.from_numpy(np.asarray(y_words, dtype=np.int64))
+        blk = max(1, self.n_assemblies // max(1, int(num_classes)))
+        T_cls = torch.zeros((int(num_classes), self.n_assemblies), dtype=torch.float32, device=self.device)
+        for c_id in range(int(num_classes)):
+            s_i = c_id * blk
+            e_i = min(self.n_assemblies, (c_id + 1) * blk)
+            if e_i > s_i:
+                T_cls[c_id, s_i:e_i] = 1.0 / float(e_i - s_i)
+
+        self.W_sym.zero_()
+        self.r_sym.zero_()
+        self._sym_seeded = True
+        rng = np.random.default_rng(self.seed + 606 if seed is None else int(seed))
+        n = len(x_t)
+        for ep in range(epochs):
+            lrs = 0.25 + 0.75 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, epochs))))
+            perm = rng.permutation(n)
+            for s0 in range(0, n, batch_size):
+                idx_b = perm[s0 : s0 + batch_size]
+                xb = x_t[idx_b].to(self.device)
+                yb = y_t[idx_b].to(self.device)
+                Bv, Tv, _ = xb.shape
+                feats_n, out_s = self._extract_sens_feat_tensor(xb, training=(self.sens_layer is not None))
+                logits = (feats_n @ self.W_sym) * 6.0
+                probs = torch.softmax(logits, dim=1)
+                delta_sym = T_cls[yb] - probs  # [B, n_assemblies]
+
+                if self.sens_layer is not None and out_s is not None:
+                    retro_feat = delta_sym @ self.R_sym_sens.T  # [B, n_win * h_sens]
+                    rw = retro_feat.view(Bv, self.n_ro_windows, self.h_sens)
+                    chunks = torch.tensor_split(torch.arange(Tv, device=self.device), self.n_ro_windows)
+                    mod_seq = torch.empty((Tv, Bv, self.h_sens), dtype=torch.float32, device=self.device)
+                    for wi, tids in enumerate(chunks):
+                        if tids.numel() > 0:
+                            mod_seq[tids] = rw[:, wi, :].unsqueeze(0)
+                    self.sens_layer.update_from_mod_seq(
+                        out_s,
+                        mod_seq,
+                        lr_w=self.eta_sens * lrs,
+                        wd=float(self.sens_cfg.rh_decay),
+                        lr_d=0.05 * lrs,
+                        lr_rec=0.010 * lrs,
+                        is_unsupervised=False,
+                    )
+
+                g_sym = (feats_n.T @ delta_sym) / float(max(1, Bv))
+                self.v_sym = 0.90 * self.v_sym + 0.10 * (g_sym * g_sym)
+                step_sym = g_sym / (torch.sqrt(self.v_sym) + 1e-3)
+                self.W_sym = torch.clamp(self.W_sym + self.eta_sym * lrs * (step_sym - 0.01 * self.W_sym), -10.0, 10.0)
+        self.W_sym = F.normalize(self.W_sym, dim=0, eps=1e-6)
+
+    @torch.no_grad()
+    def encode_sequence_assemblies(
+        self,
+        X_seq: np.ndarray,
+        n_words: int,
+        *,
+        boundary_mode: str = "fixed",
+        lesion_mode: Optional[str] = None,
+        batch_size: int = 32,
+    ) -> List[torch.Tensor]:
+        """Run Stage 1 -> Stage 2 on continuous phrase stream and return list of [N, n_assemblies] vectors."""
+        chunks = self.segment_word_chunks(X_seq, n_words, mode=boundary_mode)
+        S_words: List[torch.Tensor] = []
+        for ch in chunks:
+            parts = []
+            x_c = torch.from_numpy(ch)
+            for s0 in range(0, len(x_c), batch_size):
+                fn, _ = self._extract_sens_feat_tensor(x_c[s0 : s0 + batch_size], training=False)
+                parts.append(self.discretize_feats(fn, lesion_mode=lesion_mode))
+            S_words.append(torch.cat(parts, dim=0))
+        return S_words
+
+    @torch.no_grad()
+    def _predict_step(
+        self,
+        wm_fast: torch.Tensor,
+        wm_ctx: torch.Tensor,
+        *,
+        lesion_mode: Optional[str] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if lesion_mode == "no_trans_plasticity":
+            z = torch.zeros_like(wm_fast)
+            return z, z, z
+        wf = torch.zeros_like(wm_fast) if lesion_mode == "no_wm" else wm_fast
+        wc = torch.zeros_like(wm_ctx) if lesion_mode in ("no_wm", "no_wm_ctx") else wm_ctx
+        if lesion_mode == "no_merge":
+            m_bind = torch.zeros((wf.shape[0], self.merge_dim), dtype=torch.float32, device=self.device)
+        else:
+            m_bind = F.normalize(torch.relu(wc @ self.P_ctx) * torch.relu(wf @ self.P_fast), dim=1, eps=1e-6)
+        return wf @ self.W_trans_adj, wc @ self.W_trans_ctx, m_bind @ self.W_trans_merge
+
+    @torch.no_grad()
+    def train_grammar_sequence_unsupervised(
+        self,
+        X_seq: np.ndarray,
+        n_words: int,
+        *,
+        epochs: int = 12,
+        batch_size: int = 32,
+        boundary_mode: str = "fixed",
+        update_branches: Tuple[str, ...] = ("adj", "ctx", "merge"),
+        seed: Optional[int] = None,
+    ) -> float:
+        """Pure 0%-label Stage-3 transition learning over Stage-2 discrete symbol assemblies."""
+        S_words = self.encode_sequence_assemblies(X_seq, n_words, boundary_mode=boundary_mode, batch_size=batch_size)
+        n = S_words[0].shape[0]
+        rng = np.random.default_rng(self.seed + 707 if seed is None else int(seed))
+        mse_last = 0.0
+        for ep in range(epochs):
+            lrs = 0.35 + 0.65 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, epochs))))
+            perm = rng.permutation(n)
+            mses = []
+            for s0 in range(0, n, batch_size):
+                idb = torch.from_numpy(perm[s0 : s0 + batch_size]).to(self.device)
+                Bv = max(1, int(idb.numel()))
+                wm_ctx = S_words[0][idb]
+                for w in range(1, n_words):
+                    wm_fast = S_words[w - 1][idb]
+                    tgt = S_words[w][idb]
+                    if "adj" in update_branches and (n_words == 2 or w == 1):
+                        s_adj = wm_fast @ self.W_trans_adj
+                        e_adj = tgt - s_adj
+                        mses.append(float((e_adj * e_adj).mean().item()))
+                        ga = (wm_fast.T @ e_adj) / float(Bv)
+                        self.v_trans_adj = 0.90 * self.v_trans_adj + 0.10 * (ga * ga)
+                        self.W_trans_adj = torch.clamp(
+                            self.W_trans_adj + self.eta_trans * lrs * (ga / (torch.sqrt(self.v_trans_adj) + 1e-3) - 0.005 * self.W_trans_adj),
+                            -10.0,
+                            10.0,
+                        )
+                    if w >= 2 and "ctx" in update_branches:
+                        s_ctx = wm_ctx @ self.W_trans_ctx
+                        e_ctx = tgt - s_ctx
+                        mses.append(float((e_ctx * e_ctx).mean().item()))
+                        gc = (wm_ctx.T @ e_ctx) / float(Bv)
+                        self.v_trans_ctx = 0.90 * self.v_trans_ctx + 0.10 * (gc * gc)
+                        self.W_trans_ctx = torch.clamp(
+                            self.W_trans_ctx + self.eta_trans * lrs * (gc / (torch.sqrt(self.v_trans_ctx) + 1e-3) - 0.005 * self.W_trans_ctx),
+                            -10.0,
+                            10.0,
+                        )
+                    if w >= 2 and "merge" in update_branches:
+                        m_bind = F.normalize(torch.relu(wm_ctx @ self.P_ctx) * torch.relu(wm_fast @ self.P_fast), dim=1, eps=1e-6)
+                        s_mrg = m_bind @ self.W_trans_merge
+                        e_mrg = tgt - s_mrg
+                        mses.append(float((e_mrg * e_mrg).mean().item()))
+                        gm = (m_bind.T @ e_mrg) / float(Bv)
+                        self.v_trans_merge = 0.90 * self.v_trans_merge + 0.10 * (gm * gm)
+                        self.W_trans_merge = torch.clamp(
+                            self.W_trans_merge + self.eta_trans * 1.25 * lrs * (gm / (torch.sqrt(self.v_trans_merge) + 1e-3) - 0.005 * self.W_trans_merge),
+                            -10.0,
+                            10.0,
+                        )
+            if mses:
+                mse_last = float(np.mean(mses))
+        return mse_last
+
+    @torch.no_grad()
+    def evaluate_grammar_mmn(
+        self,
+        X_gram: np.ndarray,
+        X_odd: np.ndarray,
+        n_words: int,
+        *,
+        task_type: str = "bigram",
+        boundary_mode: str = "fixed",
+        lesion_mode: Optional[str] = None,
+        batch_size: int = 32,
+    ) -> Dict[str, float]:
+        """Evaluate grammatical vs oddball prediction surprise & assembly cosine match."""
+        S_g = self.encode_sequence_assemblies(X_gram, n_words, boundary_mode=boundary_mode, lesion_mode=lesion_mode, batch_size=batch_size)
+        S_o = self.encode_sequence_assemblies(X_odd, n_words, boundary_mode=boundary_mode, lesion_mode=lesion_mode, batch_size=batch_size)
+
+        def _scores(S_list: List[torch.Tensor]) -> Tuple[np.ndarray, np.ndarray]:
+            wm_ctx = S_list[0]
+            wm_fast = S_list[-2]
+            tgt = S_list[-1]
+            s_adj, s_ctx, s_mrg = self._predict_step(wm_fast, wm_ctx, lesion_mode=lesion_mode)
+            if task_type == "bigram":
+                s_hat = s_adj
+            elif task_type == "nonadj":
+                s_hat = s_ctx + 0.10 * s_adj
+            elif task_type == "merge":
+                s_hat = s_mrg if lesion_mode != "no_merge" else (0.5 * s_adj + 0.5 * s_ctx)
+            else:
+                raise ValueError(f"Unknown task_type: {task_type}")
+            norm_h = s_hat.norm(dim=1)
+            cos = (F.normalize(s_hat, dim=1, eps=1e-8) * tgt).sum(dim=1)
+            cos = torch.where(norm_h < 1e-7, torch.zeros_like(cos), cos)
+            surp = (1.0 - cos).cpu().numpy()
+            return surp, cos.cpu().numpy()
+
+        sg, cg = _scores(S_g)
+        so, co = _scores(S_o)
+        return {
+            "auroc": self._binary_auroc(so, sg),
+            "mean_cos_gram": float(np.mean(cg)),
+            "mean_cos_odd": float(np.mean(co)),
+        }
+
+    @torch.no_grad()
+    def evaluate_sensory_deviant_mmn(
+        self,
+        X_std: np.ndarray,
+        X_dev: np.ndarray,
+        *,
+        lesion_mode: Optional[str] = None,
+        batch_size: int = 32,
+        win_start: int = 21,
+        win_end: int = 42,
+    ) -> float:
+        """Evaluate Stage-1 acoustic deviant MMN (survives Stage-3 WM lesions)."""
+        def _seq_err(X_np: np.ndarray) -> np.ndarray:
+            xt = torch.from_numpy(np.asarray(X_np, dtype=np.float32))
+            errs = []
+            for s0 in range(0, len(xt), batch_size):
+                xb = xt[s0 : s0 + batch_size].to(self.device)
+                if xb.shape[1] < 2:
+                    errs.append(np.zeros((len(xb),), dtype=np.float32))
+                    continue
+                if self.crossmodal_hub is not None:
+                    zh, _, _ = self.crossmodal_hub._hub_from_single_or_both(xb, None)
+                    x_hat = self.crossmodal_hub._predict_a(zh[:, :-1, :])
+                else:
+                    assert self.sens_layer is not None and self.W_sens_pred is not None
+                    out = self.sens_layer.forward_sequence(xb, record_traces=False, update_homeo_f_avg=False, training=False)
+                    z_s = DeepPAULAPredictiveSubstrate._causal_trace(out["O_seq"], 0.50)
+                    x_hat = z_s[:, :-1, :] @ self.W_sens_pred
+                e = ((xb[:, 1:, :] - x_hat) ** 2).mean(dim=2)
+                w0 = max(0, min(e.shape[1] - 1, int(win_start) - 1))
+                w1 = max(w0 + 1, min(e.shape[1], int(win_end) - 1))
+                errs.append(e[:, w0:w1].mean(dim=1).cpu().numpy())
+            return np.concatenate(errs, axis=0)
+
+        return self._binary_auroc(_seq_err(X_dev), _seq_err(X_std))
+
 
 
