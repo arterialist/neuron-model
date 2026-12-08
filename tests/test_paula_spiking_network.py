@@ -750,3 +750,208 @@ def test_balanced_v2_crossmodal_and_cocktail_party():
     cs_mism = csub.compute_congruence_surprise(Xa[:4], Xv[1:5], batch_size=4)["combined_surprise"].mean()
     assert cs_mism > cs_match, f"Expected mism ({cs_mism:.4f}) > match ({cs_match:.4f})"
 
+
+def test_bipolar_nmda_bac_coincidence_and_branch_matched_traces():
+    """Verify multi-timescale dendritic_decay_vec + bac_coincidence + LPL aux neuromodulation."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(103)
+    T, C = 28, 12
+    X_list, y_list = [], []
+    # Class 0: slow early burst (t=4..8) paired with fast late pulse (t=18..19)
+    # Class 1: same total spikes, reversed or unpaired coincidence
+    for i in range(64):
+        x = (rng.random((T, C)) < 0.05).astype(np.float32) * 0.3
+        cls = i % 2
+        if cls == 0:
+            x[4:9, 0:2] = 1.0
+            x[17:19, 4:6] = 1.0
+        else:
+            x[4:9, 2:4] = 1.0
+            x[17:19, 4:6] = 1.0
+        X_list.append(x)
+        y_list.append(cls)
+
+    X_np = np.stack(X_list, axis=0)
+    y_np = np.asarray(y_list, dtype=np.int64)
+    cfg = PAULASpikingConfig(
+        lambda_param=6.0,
+        r_base=0.25,
+        b_base=0.70,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        plastic_delays=True,
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_nonlin="bac_coincidence",
+        dendritic_decay_vec=(0.0, 0.55),
+        bac_gain=0.35,
+        lpl_aux_weight=0.20,
+        lpl_decorr_weight=0.15,
+        eta_post=0.025,
+        eta_delay=0.05,
+        eta_ro=0.05,
+    )
+    net = PAULASpikingNetwork(C, [32], 2, cfg=cfg, learn_hidden=True, hid_init_scale=3.5, seed=103)
+    xt, yt = torch.from_numpy(X_np), torch.from_numpy(y_np)
+    for _ in range(30):
+        net.train_step_online(xt, yt)
+    acc = float((net.predict_scores(X_np).argmax(axis=1) == y_np).mean() * 100.0)
+    assert acc >= 85.0, f"Expected BAC+LPL PAULA >= 85%, got {acc:.2f}%"
+    assert torch.isfinite(net.hidden_layers[0].u_i_info).all()
+
+
+def test_live_hidden_neuron_consolidation_and_novelty_recruitment():
+    """Verify neuron_consolidation + novelty_recruit_bonus retain Task 0 with live hidden plasticity."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(109)
+    T, C = 24, 16
+    X_list, y_list = [], []
+    for cls in range(8):
+        for _ in range(20):
+            x = (rng.random((T, C)) < 0.10).astype(np.float32) * 0.5
+            x[4:7, (2 * cls) % C] = 1.0
+            x[12:15, (2 * cls + 1) % C] = 1.0
+            X_list.append(x)
+            y_list.append(cls)
+    X_all = np.stack(X_list, axis=0)
+    y_all = np.asarray(y_list, dtype=np.int64)
+
+    cfg = PAULASpikingConfig(
+        lambda_param=6.0,
+        r_base=0.25,
+        b_base=0.70,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        plastic_delays=True,
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_nonlin="bipolar_nmda",
+        dendritic_kwta_frac=0.20,
+        metaplastic_consolidation=True,
+        alpha_consol=2.5,
+        beta_consol=16.0,
+        cil_mode=True,
+        ro_norm_homeostasis=True,
+        cil_drift_free=True,
+        beta_col_shield=25.0,
+        neuron_consolidation=True,
+        alpha_neuron_consol=0.30,
+        beta_neuron_consol=16.0,
+        novelty_recruit_bonus=0.20,
+        eta_post=0.008,
+        eta_ro=0.05,
+        wd_ro=0.02,
+    )
+    net = PAULASpikingNetwork(C, [64], 8, cfg=cfg, learn_hidden=True, hid_init_scale=3.2, seed=109)
+    for task_id in range(4):
+        tm = (y_all >= 2 * task_id) & (y_all < 2 * (task_id + 1))
+        xt = torch.from_numpy(X_all[tm])
+        yt = torch.from_numpy(y_all[tm])
+        for _ in range(20):
+            net.train_step_online(xt, yt)
+    preds = net.predict_scores(X_all).argmax(axis=1)
+    acc = float((preds == y_all).mean() * 100.0)
+    unp = net.hidden_layers[0].u_neuron_plast
+    assert acc >= 75.0, f"Expected live-hidden recruited CIL >= 75%, got {acc:.2f}%"
+    assert float(unp.max().item()) > 0.05 and torch.isfinite(unp).all()
+
+
+def test_apical_pc_hierarchical_mmn_and_generative_imagination():
+    """Verify DeepPAULAPredictiveSubstrate apical_pc_mode learns transition grammar A->B MMN & recall."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import DeepPAULAPredictiveSubstrate
+
+    T1, C = 16, 8
+    # 2 orthogonal patterns for slot A/B: grammar is 0->1 and 1->0; oddball is 0->0 and 1->1
+    p0 = np.zeros((T1, C), dtype=np.float32)
+    p1 = np.zeros((T1, C), dtype=np.float32)
+    for t in range(1, T1 - 1):
+        p0[t, t % 4] = 1.0
+        p1[t, 4 + (t % 4)] = 1.0
+    pats = [p0, p1]
+
+    gram = np.stack([np.concatenate([pats[i % 2], pats[1 - (i % 2)]], axis=0) for i in range(24)], axis=0)
+    odd = np.stack([np.concatenate([pats[i % 2], pats[i % 2]], axis=0) for i in range(24)], axis=0)
+
+    sub = DeepPAULAPredictiveSubstrate(
+        C,
+        h1_dim=28,
+        h2_dim=20,
+        horizons=(1, 3),
+        eta_pred=0.05,
+        z1_decay=0.45,
+        z2_decay=0.82,
+        apical_pc_mode=True,
+        gram_lag=12,
+        apical_burst_gain=0.25,
+        td_imag_gain=0.45,
+        seed=17,
+    )
+    for _ in range(45):
+        sub.train_step_predictive(torch.from_numpy(gram))
+
+    st_g = sub.compute_surprise_trace(gram[:8], batch_size=8)
+    st_o = sub.compute_surprise_trace(odd[:8], batch_size=8)
+    st_les = sub.compute_surprise_trace(odd[:8], batch_size=8, lesion_mode="no_topdown")
+    assert "apical_mmn_mse" in st_g and "l2_gram_mmn_mse" in st_g
+    ap_g = float(st_g["apical_mmn_mse"][:, T1 + 2 : -2].mean())
+    ap_o = float(st_o["apical_mmn_mse"][:, T1 + 2 : -2].mean())
+    assert ap_o > ap_g * 1.10, f"Expected apical oddball MMN ({ap_o:.4f}) > grammatical ({ap_g:.4f})"
+    assert float(st_les["apical_mmn_mse"].mean()) == 0.0
+
+    im = sub.autonomous_imagination_rollout(
+        gram[:8], cue_ticks=T1, rollout_steps=(10,), oddball_future_np=odd[:8], batch_size=8
+    )
+    assert im["horizons"][10]["associative_recall_acc_pct"] >= 75.0
+
+
+def test_contrastive_lpl_v3_crossmodal_hub():
+    """Verify CrossModalPAULASubstrate contrastive_lpl_v3 aligns classes across A/V zero-shot."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import CrossModalPAULASubstrate
+
+    T, Ca, Cv = 24, 6, 8
+    motifs_a, motifs_v = [], []
+    for k in range(3):
+        ma = np.zeros((T, Ca), dtype=np.float32)
+        mv = np.zeros((T, Cv), dtype=np.float32)
+        for t in range(1, T - 1):
+            ma[t, (k * 2 + (t // 2)) % Ca] = 4.0
+            mv[t, (k * 3 + (t // 2)) % Cv] = 0.05
+        motifs_a.append(ma)
+        motifs_v.append(mv)
+
+    Xa = np.stack([motifs_a[i % 3] for i in range(18)], axis=0)
+    Xv = np.stack([motifs_v[i % 3] for i in range(18)], axis=0)
+
+    csub = CrossModalPAULASubstrate(
+        Ca, Cv, enc_dim=24, hub_dim=32, eta_pred=0.05, p_drop_mod=0.5, contrastive_lpl_v3=True, n_branches=2, seed=29
+    )
+    for _ in range(70):
+        csub.train_step_crossmodal(torch.from_numpy(Xa), torch.from_numpy(Xv))
+    h_after = csub.hallucinate_crossmodal(Xa[:6], Xv[:6], batch_size=6)
+    assert h_after["a2v_mse_drop_pct"] > 20.0
+    assert h_after["v2a_mse_drop_pct"] > 20.0
+    assert h_after["a2v_cos"] > h_after["a2v_shuffled_cos"] + 0.15
+    ea, ev = csub.extract_hub_embeddings(Xa[:3], Xv[:3], batch_size=3)
+    ea_n = ea / (np.linalg.norm(ea, axis=1, keepdims=True) + 1e-8)
+    ev_n = ev / (np.linalg.norm(ev, axis=1, keepdims=True) + 1e-8)
+    sims = ea_n @ ev_n.T
+    r1 = float((sims.argmax(axis=1) == np.arange(3)).mean() * 100.0)
+    assert r1 >= 99.0, f"Expected 100% 3-class cross-modal alignment, got {r1:.1f}%"
+
+

@@ -169,6 +169,17 @@ class PAULASpikingConfig:
     cil_drift_free: bool = False
     beta_col_shield: float = 25.0
 
+    # --- Round 9 Multi-Timescale BAC Dendrites, Local-SSL (LPL), & Live-Hidden Recruitment (opt-in) ---
+    dendritic_decay_vec: Optional[Tuple[float, ...]] = None
+    nmda_bipolar_kappa: float = 0.65
+    bac_gain: float = 0.0
+    lpl_aux_weight: float = 0.0
+    lpl_decorr_weight: float = 0.15
+    neuron_consolidation: bool = False
+    alpha_neuron_consol: float = 0.25
+    beta_neuron_consol: float = 20.0
+    novelty_recruit_bonus: float = 0.0
+
 
 class OnlineEIDecorrelator:
     """Strictly online causal anti-Hebbian E-I lateral decorrelator (0% labels, 0% backprop).
@@ -263,6 +274,10 @@ class PAULASpikingLayer:
         self.u_i_plast = torch.zeros((self.in_dim, self.n_comp), dtype=torch.float32, device=self.device)
         self.u_i_adapt = torch.full((self.in_dim, self.out_dim, 2), 0.5, dtype=torch.float32, device=self.device)
         self.u_branch_plast = torch.zeros((self.out_dim, self.n_branches), dtype=torch.float32, device=self.device)
+        self.u_neuron_plast = torch.zeros((self.out_dim,), dtype=torch.float32, device=self.device)
+        self.lpl_mu = torch.zeros((self.out_dim,), dtype=torch.float32, device=self.device)
+        self.lpl_var = torch.ones((self.out_dim,), dtype=torch.float32, device=self.device)
+        self._lpl_init = False
 
         # Strictly local O(1) per-synapse RMS metaplastic accumulators
         self.v_w = torch.zeros((self.in_dim, self.n_comp), dtype=torch.float32, device=self.device)
@@ -388,6 +403,21 @@ class PAULASpikingLayer:
         self._w_bin = w_bin * d_pows[:, None, :]
         self._dirty_bins = False
 
+    def _branch_decays(self) -> Optional[torch.Tensor]:
+        """Return per-branch causal decay rates [n_branches] if active, else None."""
+        cfg = self.cfg
+        if cfg.dendritic_decay_vec is not None and len(cfg.dendritic_decay_vec) == self.n_branches:
+            vals = torch.tensor(
+                [max(0.0, min(0.95, float(v))) for v in cfg.dendritic_decay_vec],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            return vals if bool((vals > 0.0).any()) else None
+        gd = max(0.0, min(0.95, float(cfg.dendritic_decay)))
+        if gd > 0.0:
+            return torch.full((self.n_branches,), gd, dtype=torch.float32, device=self.device)
+        return None
+
     @torch.no_grad()
     def _activate_dendritic_tensor(
         self,
@@ -412,6 +442,12 @@ class PAULASpikingLayer:
         elif mode == "gated_relu":
             A_br = a0 * V_br + (1.0 - a0) * torch.relu(V_br - theta)
             G_br = torch.where(V_br > theta, torch.ones_like(V_br), torch.full_like(V_br, a0))
+        elif mode in ("bipolar_nmda", "bac_coincidence"):
+            kappa = max(0.0, float(cfg.nmda_bipolar_kappa))
+            v_abs = V_br.abs()
+            s = torch.sigmoid(beta * (v_abs - theta))
+            A_br = V_br * (1.0 + kappa * s)
+            G_br = 1.0 + kappa * s + kappa * v_abs * beta * s * (1.0 - s)
         else:
             A_br = V_br
             G_br = torch.ones_like(V_br)
@@ -423,6 +459,24 @@ class PAULASpikingLayer:
             mask_br.scatter_(-1, top_idx, 1.0)
             A_br = A_br * mask_br
             G_br = G_br * mask_br
+
+        if mode == "bac_coincidence" and self.n_branches >= 2 and (self.n_branches % 2 == 0) and float(cfg.bac_gain) != 0.0:
+            bg = float(cfg.bac_gain)
+            a0_p = A_br[..., 0::2]
+            a1_p = A_br[..., 1::2]
+            t0 = torch.tanh(a0_p)
+            sp1 = F.softplus(a1_p)
+            sig1 = torch.sigmoid(a1_p)
+            bac = bg * t0 * sp1
+            # Multiply pair-level gain so G_br / sqrt(n_branches) reproduces exact dI_soma/dV_br
+            g_mult = bg * float(np.sqrt(2.0))
+            G_br = G_br.clone()
+            G_br[..., 0::2] = G_br[..., 0::2] * torch.clamp(1.0 + g_mult * (1.0 - t0 * t0) * sp1, min=0.1, max=4.0)
+            G_br[..., 1::2] = G_br[..., 1::2] * torch.clamp(1.0 + g_mult * t0 * sig1, min=0.1, max=4.0)
+            I_soma = A_br.sum(dim=-1) / float(np.sqrt(float(self.n_branches))) + bac.sum(dim=-1) / float(
+                np.sqrt(float(self.n_branches // 2))
+            )
+            return I_soma, G_br, A_br
 
         I_soma = A_br.sum(dim=-1) / float(np.sqrt(float(self.n_branches)))
         return I_soma, G_br, A_br
@@ -438,16 +492,17 @@ class PAULASpikingLayer:
         """Apply active dendritic branch dynamics, nonlinearity, and branch k-WTA to [B, T, n_comp]."""
         if self.n_branches <= 1:
             return I_comp, None, None
-        cfg = self.cfg
         B, T, _ = I_comp.shape
         D_br = I_comp.view(B, T, self.out_dim, self.n_branches)
 
-        gd = float(cfg.dendritic_decay)
-        if gd > 0.0:
+        gd_t = self._branch_decays()
+        if gd_t is not None:
+            gd_v = gd_t.view(1, 1, self.n_branches)
+            one_m = 1.0 - gd_v
             V_br = torch.empty_like(D_br)
             vb = torch.zeros((B, self.out_dim, self.n_branches), dtype=torch.float32, device=I_comp.device)
             for t in range(T):
-                vb = gd * vb + D_br[:, t, :, :]
+                vb = gd_v * vb + one_m * D_br[:, t, :, :]
                 V_br[:, t, :, :] = vb
         else:
             V_br = D_br
@@ -600,6 +655,7 @@ class PAULASpikingLayer:
         vanilla_step_y: Optional[torch.Tensor] = None,
         disable_rec: bool = False,
         nonlin_override: Optional[str] = None,
+        novelty_signal: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Run T-tick PAULA Model-H rollout on [B, T, in_dim] input spike train.
 
@@ -643,6 +699,14 @@ class PAULASpikingLayer:
         else:
             r_eff = r_vec.unsqueeze(0)
             b_eff = b_vec.unsqueeze(0)
+
+        if training and float(cfg.novelty_recruit_bonus) > 0.0 and novelty_signal is not None:
+            uncomm = 1.0 / (1.0 + 2.0 * torch.clamp(self.u_neuron_plast, min=0.0))
+            nov = novelty_signal.to(device=self.device, dtype=torch.float32)
+            nov = nov.view(-1, 1) if nov.ndim >= 1 else nov.view(1, 1)
+            drop_th = float(cfg.novelty_recruit_bonus) * nov * uncomm.unsqueeze(0)
+            r_eff = torch.clamp(r_eff - drop_th, min=0.04)
+            b_eff = torch.clamp(b_eff - drop_th, min=0.08)
 
         need_elig = bool((record_eligibility or record_traces) and cfg.eligibility_traces)
         need_delay_elig = bool(need_elig and cfg.plastic_delays)
@@ -887,6 +951,7 @@ class PAULASpikingLayer:
         grad_rec: Optional[torch.Tensor] = None,
         lr_rec: Optional[float] = None,
         clamp_nonneg: bool = False,
+        wd_neuron_mult: Optional[torch.Tensor] = None,
     ) -> None:
         cfg = self.cfg
         rms_eps = float(cfg.rms_eps)
@@ -897,20 +962,21 @@ class PAULASpikingLayer:
         else:
             step_w = grad_w
 
+        wd_eff = float(wd) if wd_neuron_mult is None else (float(wd) * wd_neuron_mult)
         self.last_grad_w = grad_w
         if cfg.metaplastic_consolidation:
             gate = 1.0 / (1.0 + float(cfg.beta_consol) * torch.clamp(self.u_i_plast, min=0.0))
             if cfg.cil_drift_free:
                 g2 = gate * gate
-                dw = float(lr_w) * (gate * step_w - (g2 * g2) * float(wd) * self.u_i_info)
+                dw = float(lr_w) * (gate * step_w - (g2 * g2) * wd_eff * self.u_i_info)
             elif cfg.cil_mode:
-                dw = float(lr_w) * (gate * step_w - (gate * gate) * float(wd) * self.u_i_info)
+                dw = float(lr_w) * (gate * step_w - (gate * gate) * wd_eff * self.u_i_info)
             else:
-                dw = float(lr_w) * gate * (step_w - float(wd) * self.u_i_info)
+                dw = float(lr_w) * gate * (step_w - wd_eff * self.u_i_info)
             if imp_w is not None:
                 self.u_i_plast = torch.clamp(self.u_i_plast + float(cfg.alpha_consol) * imp_w, min=0.0, max=50.0)
         else:
-            dw = float(lr_w) * (step_w - float(wd) * self.u_i_info)
+            dw = float(lr_w) * (step_w - wd_eff * self.u_i_info)
 
         w_min = 0.0 if clamp_nonneg else float(cfg.w_min)
         self.u_i_info = torch.clamp(self.u_i_info + dw, w_min, float(cfg.w_max))
@@ -997,6 +1063,37 @@ class PAULASpikingLayer:
         """
         cfg = self.cfg
         T, B, _ = mod_seq.shape
+
+        # Local Self-Supervised Slowness + Anti-Hebbian Variance/Decorrelation (Halvagal & Zenke LPL)
+        o_seq = trace_dict.get("O_seq")
+        if float(cfg.lpl_aux_weight) > 0.0 and o_seq is not None and T > 1:
+            z_slow = DeepPAULAPredictiveSubstrate._causal_trace(o_seq, 0.85)
+            e_slow = (z_slow[:, :-1, :] - o_seq[:, 1:, :]).permute(1, 0, 2)
+            r_b = o_seq.mean(dim=1)
+            b_mu = r_b.mean(dim=0)
+            b_var = r_b.var(dim=0, unbiased=False) + 1e-4 if B > 1 else torch.ones_like(b_mu)
+            if not self._lpl_init:
+                self.lpl_mu.copy_(b_mu)
+                self.lpl_var.copy_(b_var)
+                self._lpl_init = True
+            else:
+                self.lpl_mu.mul_(0.96).add_(0.04 * b_mu)
+                self.lpl_var.mul_(0.96).add_(0.04 * b_var)
+            if B > 1:
+                zc = r_b - self.lpl_mu.unsqueeze(0)
+                eye_d = torch.eye(self.out_dim, dtype=torch.float32, device=self.device)
+                cov_off = ((zc.T @ zc) / float(B)) * (1.0 - eye_d)
+                m_dec = -(zc @ cov_off)
+                m_var = (r_b - r_b.mean(dim=0, keepdim=True)) * (0.04 / (self.lpl_var.unsqueeze(0) + 0.01))
+                m_lpl = e_slow + (0.35 * m_var + float(cfg.lpl_decorr_weight) * m_dec).unsqueeze(0)
+            else:
+                m_lpl = e_slow
+            rms_lpl = torch.sqrt(torch.mean(m_lpl * m_lpl)) + 1e-8
+            rms_task = float(torch.sqrt(torch.mean(mod_seq * mod_seq)).item())
+            tgt_rms = rms_task if rms_task > 1e-6 else 0.25
+            mod_seq = mod_seq.clone()
+            mod_seq[:-1] = mod_seq[:-1] + float(cfg.lpl_aux_weight) * m_lpl * (tgt_rms / rms_lpl)
+
         m_r_seq = torch.relu(mod_seq)
         m_s_seq = torch.relu(-mod_seq)
         self.M_vector = 0.5 * self.M_vector + 0.5 * torch.stack(
@@ -1014,6 +1111,25 @@ class PAULASpikingLayer:
         A_br_TB: Optional[torch.Tensor] = trace_dict.get("A_br_TB")
 
         mod_psi = mod_seq * psi_hist  # [T, B, out_dim]
+        wd_neuron_mult: Optional[torch.Tensor] = None
+        if cfg.neuron_consolidation:
+            n_shield = 1.0 / torch.pow(1.0 + float(cfg.beta_neuron_consol) * torch.clamp(self.u_neuron_plast, min=0.0), 2)
+            mod_psi = mod_psi * n_shield.view(1, 1, self.out_dim)
+            wd_n = (n_shield * n_shield).repeat_interleave(self.n_branches) if self.n_branches > 1 else (n_shield * n_shield)
+            wd_neuron_mult = wd_n.unsqueeze(0)
+            if o_seq is not None:
+                o_b = o_seq.mean(dim=1)
+                k_top = max(1, int(round(0.20 * self.out_dim)))
+                top_i = torch.topk(o_b, k=min(k_top, self.out_dim), dim=1, largest=True).indices
+                win_n = torch.zeros_like(o_b).scatter_(1, top_i, 1.0)
+                o_norm = o_b / torch.clamp(o_b.mean(), min=1e-6)
+                mr_b = m_r_seq.mean(dim=0)
+                mr_norm = mr_b / torch.clamp(mr_b.mean(), min=1e-6)
+                imp_n = (win_n * o_norm * mr_norm).mean(dim=0)
+                self.u_neuron_plast = torch.clamp(
+                    self.u_neuron_plast + float(cfg.alpha_neuron_consol) * imp_n, 0.0, 50.0
+                )
+
         need_consol = bool(cfg.metaplastic_consolidation)
         pos_mod_psi = (m_r_seq * psi_hist) if need_consol else None
         if self.n_branches > 1:
@@ -1061,27 +1177,74 @@ class PAULASpikingLayer:
         inv_bt = 1.0 / float(max(1, B * T))
         zero_pad = torch.zeros((1, B, self.in_dim), dtype=torch.float32, device=self.device)
 
+        gd_t = self._branch_decays() if self.n_branches > 1 else None
+        if gd_t is not None:
+            gd_unique = [float(v) for v in torch.unique(gd_t).tolist()]
+            z_by_gd: Dict[float, torch.Tensor] = {}
+            for gdv in gd_unique:
+                if gdv <= 0.0:
+                    z_by_gd[gdv] = z0_hist
+                else:
+                    zb = torch.zeros((B, self.in_dim), dtype=torch.float32, device=self.device)
+                    z_seq = torch.empty_like(z0_hist)
+                    one_m = 1.0 - gdv
+                    for tt in range(T):
+                        zb = gdv * zb + one_m * z0_hist[tt]
+                        z_seq[tt] = zb
+                    z_by_gd[gdv] = z_seq
+            gd_cols = gd_t.repeat(self.out_dim)
+            gd_groups = [(gdv, torch.nonzero(gd_cols == gdv, as_tuple=False).squeeze(1)) for gdv in gd_unique]
+        else:
+            gd_groups = None
+
         for k in range(d_max + 1):
             if k >= T:
                 break
-            zk_f = z0_hist[: T - k].reshape(-1, self.in_dim)          # [(T-k)*B, in_dim]
-            mp_f = mod_comp[k:].reshape(-1, self.n_comp)              # [(T-k)*B, n_comp]
             d_pow_k = torch.pow(self.delta_comp, float(k)).unsqueeze(0)  # [1, n_comp]
             scale_k = inv_bt * d_pow_k
-            ck = (zk_f.T @ mp_f) * scale_k                            # [in_dim, n_comp]
+            mp_T = mod_comp[k:].reshape(-1, self.n_comp)
+            if gd_groups is None:
+                zk_f = z0_hist[: T - k].reshape(-1, self.in_dim)
+                ck = (zk_f.T @ mp_T) * scale_k
+            elif len(gd_groups) == 1:
+                zk_f = z_by_gd[gd_groups[0][0]][: T - k].reshape(-1, self.in_dim)
+                ck = (zk_f.T @ mp_T) * scale_k
+            else:
+                ck = torch.zeros((self.in_dim, self.n_comp), dtype=torch.float32, device=self.device)
+                for gdv, cols in gd_groups:
+                    zk_g = z_by_gd[gdv][: T - k].reshape(-1, self.in_dim)
+                    ck[:, cols] = (zk_g.T @ mp_T[:, cols]) * scale_k[:, cols]
 
             if grad_d is not None:
                 if cfg.delay_elig_mode == "centered_diff":
                     L = T - k
-                    z_prev = torch.cat([zero_pad, z0_hist[: L - 1]], dim=0) if L > 1 else zero_pad
-                    z_next = torch.cat([z0_hist[1:], zero_pad], dim=0) if k == 0 else z0_hist[1 : L + 1]
-                    slope_k = (0.5 * (z_prev - z_next)).reshape(-1, self.in_dim)
-                    edk = (slope_k.T @ mp_f) * scale_k
+                    if gd_groups is None or len(gd_groups) == 1:
+                        z_src = z0_hist if gd_groups is None else z_by_gd[gd_groups[0][0]]
+                        z_prev = torch.cat([zero_pad, z_src[: L - 1]], dim=0) if L > 1 else zero_pad
+                        z_next = torch.cat([z_src[1:], zero_pad], dim=0) if k == 0 else z_src[1 : L + 1]
+                        slope_k = (0.5 * (z_prev - z_next)).reshape(-1, self.in_dim)
+                        edk = (slope_k.T @ mp_T) * scale_k
+                    else:
+                        edk = torch.zeros((self.in_dim, self.n_comp), dtype=torch.float32, device=self.device)
+                        for gdv, cols in gd_groups:
+                            z_src = z_by_gd[gdv]
+                            z_prev = torch.cat([zero_pad, z_src[: L - 1]], dim=0) if L > 1 else zero_pad
+                            z_next = torch.cat([z_src[1:], zero_pad], dim=0) if k == 0 else z_src[1 : L + 1]
+                            slope_k = (0.5 * (z_prev - z_next)).reshape(-1, self.in_dim)
+                            edk[:, cols] = (slope_k.T @ mp_T[:, cols]) * scale_k[:, cols]
                 elif d0_hist is not None:
                     dk_f = d0_hist[: T - k].reshape(-1, self.in_dim)
-                    edk = (dk_f.T @ mp_f) * scale_k
+                    edk = (dk_f.T @ mp_T) * scale_k
             if imp_w is not None and pos_comp is not None:
-                ik = (torch.abs(zk_f).T @ pos_comp[k:].reshape(-1, self.n_comp)) * scale_k
+                pc_T = pos_comp[k:].reshape(-1, self.n_comp)
+                if gd_groups is None or len(gd_groups) == 1:
+                    z_src = z0_hist if gd_groups is None else z_by_gd[gd_groups[0][0]]
+                    ik = (torch.abs(z_src[: T - k].reshape(-1, self.in_dim)).T @ pc_T) * scale_k
+                else:
+                    ik = torch.zeros((self.in_dim, self.n_comp), dtype=torch.float32, device=self.device)
+                    for gdv, cols in gd_groups:
+                        z_src = z_by_gd[gdv]
+                        ik[:, cols] = (torch.abs(z_src[: T - k].reshape(-1, self.in_dim)).T @ pc_T[:, cols]) * scale_k[:, cols]
 
             m0 = k0 == k
             if m0.any():
@@ -1117,6 +1280,7 @@ class PAULASpikingLayer:
             grad_rec=grad_rec,
             lr_rec=lr_rec,
             clamp_nonneg=clamp_nonneg,
+            wd_neuron_mult=wd_neuron_mult,
         )
         return m_mag
 
@@ -1199,8 +1363,12 @@ class PAULASpikingNetwork:
         ro_cfg.n_branches = 1
         ro_cfg.dendritic_nonlin = "none"
         ro_cfg.dendritic_decay = 0.0
+        ro_cfg.dendritic_decay_vec = None
         ro_cfg.branch_kwta_k = 0
         ro_cfg.dendritic_surprise_gating = False
+        ro_cfg.neuron_consolidation = False
+        ro_cfg.novelty_recruit_bonus = 0.0
+        ro_cfg.lpl_aux_weight = 0.0
         ro_cfg.p_release = 1.0
         ro_cfg.psi_mode = "membrane" if self.cfg.eligibility_traces else self.cfg.psi_mode
         ro_cfg.r_base = 0.6
@@ -1247,6 +1415,7 @@ class PAULASpikingNetwork:
             else None
         )
         self.last_hidden_m_mag: float = 0.0
+        self._ema_batch_novelty: float = 0.0
 
     @torch.no_grad()
     def _multiwindow_dendritic_pool(self, seq: torch.Tensor) -> torch.Tensor:
@@ -1271,12 +1440,18 @@ class PAULASpikingNetwork:
 
         hid_outs: List[Dict[str, Any]] = []
         tot_spikes = 0.0
+        nov_sig = (
+            torch.tensor(self._ema_batch_novelty, dtype=torch.float32, device=self.device)
+            if (training and float(self.cfg.novelty_recruit_bonus) > 0.0)
+            else None
+        )
         for layer in self.hidden_layers:
             out = layer.forward_sequence(
                 cur,
                 record_traces=record_traces,
                 update_homeo_f_avg=update_homeostasis,
                 training=training,
+                novelty_signal=nov_sig,
             )
             hid_outs.append(out)
             cur = out["O_seq"]
@@ -1355,6 +1530,9 @@ class PAULASpikingNetwork:
         y_oh = torch.zeros_like(V_ro)
         y_oh.scatter_(1, yb.view(-1, 1), 1.0)
         if cfg.cil_mode:
+            if float(cfg.novelty_recruit_bonus) > 0.0:
+                nov_now = float(torch.clamp(1.0 - V_ro.max(dim=1).values, 0.0, 1.0).mean().item())
+                self._ema_batch_novelty = 0.70 * self._ema_batch_novelty + 0.30 * nov_now
             delta_ro = torch.where(
                 y_oh > 0.5,
                 torch.relu(1.0 - V_ro),
@@ -1973,6 +2151,10 @@ class DeepPAULAPredictiveSubstrate:
         dendritic_surprise_gating: bool = False,
         alpha_branch_consol: float = 1.5,
         beta_branch_consol: float = 8.0,
+        apical_pc_mode: bool = False,
+        gram_lag: int = 30,
+        apical_burst_gain: float = 0.25,
+        td_imag_gain: float = 0.45,
         seed: int = 11,
         device: Optional[torch.device] = None,
     ):
@@ -1987,6 +2169,10 @@ class DeepPAULAPredictiveSubstrate:
         self.top_down_enabled = bool(top_down_enabled and use_hierarchy)
         self.td_feedback_gain = float(td_feedback_gain)
         self.use_hierarchy = bool(use_hierarchy)
+        self.apical_pc_mode = bool(apical_pc_mode and use_hierarchy)
+        self.gram_lag = int(gram_lag)
+        self.apical_burst_gain = float(apical_burst_gain)
+        self.td_imag_gain = float(td_imag_gain)
         self.device = device if device is not None else torch.device("cpu")
         self.seed = int(seed)
 
@@ -2082,6 +2268,8 @@ class DeepPAULAPredictiveSubstrate:
                 dendritic_surprise_gating=dendritic_surprise_gating,
                 alpha_branch_consol=alpha_branch_consol,
                 beta_branch_consol=beta_branch_consol,
+                lpl_aux_weight=0.25 if self.apical_pc_mode else 0.0,
+                lpl_decorr_weight=0.18,
             )
             self.layer2: Optional[PAULASpikingLayer] = PAULASpikingLayer(
                 self.h1_dim,
@@ -2114,11 +2302,60 @@ class DeepPAULAPredictiveSubstrate:
             rtd = torch.randn((self.h2_dim, self.h1_dim), generator=g_rng, dtype=torch.float32)
             rtd = rtd / (rtd.norm(dim=0, keepdim=True) + 1e-8) * float(np.sqrt(float(self.h1_dim) / max(1, self.h2_dim)))
             self.R_td_21 = rtd.to(self.device)
+            if self.apical_pc_mode:
+                self.W_apical_ctx = torch.zeros((self.h2_dim, self.h1_dim), dtype=torch.float32, device=self.device)
+                self.v_apical_ctx = torch.zeros((self.h2_dim, self.h1_dim), dtype=torch.float32, device=self.device)
+                rac = torch.randn((self.h2_dim, self.h1_dim), generator=g_rng, dtype=torch.float32)
+                self.R_apical_ctx = (rac / (rac.norm(dim=0, keepdim=True) + 1e-8) * float(np.sqrt(float(self.h1_dim) / max(1, self.h2_dim)))).to(self.device)
+                self.W_gram_22 = torch.zeros((self.h2_dim, self.h2_dim), dtype=torch.float32, device=self.device)
+                self.v_gram_22 = torch.zeros((self.h2_dim, self.h2_dim), dtype=torch.float32, device=self.device)
+                self.mu_z1 = torch.zeros((self.h1_dim,), dtype=torch.float32, device=self.device)
+                self.mu_z2 = torch.zeros((self.h2_dim,), dtype=torch.float32, device=self.device)
+                self._mu_init = False
+            else:
+                self.W_apical_ctx = None
+                self.v_apical_ctx = None
+                self.R_apical_ctx = None
+                self.W_gram_22 = None
+                self.v_gram_22 = None
+                self.mu_z1 = torch.zeros((self.h1_dim,), dtype=torch.float32, device=self.device)
+                self.mu_z2 = torch.zeros((max(1, self.h2_dim),), dtype=torch.float32, device=self.device)
+                self._mu_init = False
         else:
             self.W_td_21 = None
             self.v_td_21 = None
             self.R_td_21 = None
+            self.W_apical_ctx = None
+            self.v_apical_ctx = None
+            self.R_apical_ctx = None
+            self.W_gram_22 = None
+            self.v_gram_22 = None
+            self.mu_z1 = torch.zeros((self.h1_dim,), dtype=torch.float32, device=self.device)
+            self.mu_z2 = torch.zeros((1,), dtype=torch.float32, device=self.device)
+            self._mu_init = False
         self.last_hidden_m_mag: float = 0.0
+
+    @staticmethod
+    def _context_lags(T: int, gram_lag: int) -> List[int]:
+        lags = [lg for lg in (gram_lag - 6, gram_lag, gram_lag + 6) if 0 < lg < T]
+        if not lags and T > 2:
+            lags = [max(1, T // 3)]
+        return lags
+
+    @staticmethod
+    def _causal_context_trace(Z2: torch.Tensor, gram_lag: int) -> Tuple[torch.Tensor, int]:
+        """Pool strictly causal multi-lag L2 context C2[t] from Z2[t - lag]."""
+        B, T, H2 = Z2.shape
+        lags = DeepPAULAPredictiveSubstrate._context_lags(T, gram_lag)
+        C2 = torch.zeros_like(Z2)
+        if not lags:
+            return C2, T
+        cnt = torch.zeros((1, T, 1), dtype=torch.float32, device=Z2.device)
+        for lg in lags:
+            C2[:, lg:, :] += Z2[:, : T - lg, :]
+            cnt[:, lg:, :] += 1.0
+        C2 = C2 / torch.clamp(cnt, min=1.0)
+        return C2, min(lags)
 
     @staticmethod
     def _causal_trace(O_seq: torch.Tensor, decay: float) -> torch.Tensor:
@@ -2146,8 +2383,8 @@ class DeepPAULAPredictiveSubstrate:
 
         out1 = self.layer1.forward_sequence(
             X,
-            record_traces=record_traces if not td_active else False,
-            update_homeo_f_avg=update_homeostasis and (not td_active),
+            record_traces=record_traces if (not td_active or self.apical_pc_mode) else False,
+            update_homeo_f_avg=update_homeostasis and ((not td_active) or self.apical_pc_mode),
             training=training,
             disable_rec=dis_rec,
             nonlin_override=nl_ov,
@@ -2158,15 +2395,15 @@ class DeepPAULAPredictiveSubstrate:
 
         out2_p1 = self.layer2.forward_sequence(
             out1["O_seq"],
-            record_traces=False if td_active else record_traces,
-            update_homeo_f_avg=update_homeostasis and (not td_active),
+            record_traces=record_traces if (not td_active or self.apical_pc_mode) else False,
+            update_homeo_f_avg=update_homeostasis and ((not td_active) or self.apical_pc_mode),
             training=training,
             disable_rec=dis_rec,
             nonlin_override=nl_ov,
         )
         Z2 = self._causal_trace(out2_p1["O_seq"], self.z2_decay)
 
-        if not td_active or self.W_td_21 is None:
+        if (not td_active) or self.W_td_21 is None or self.apical_pc_mode:
             return torch.cat([Z1, Z2], dim=2), out1, out2_p1, Z1, Z2
 
         # Top-down apical causal feedback from Layer 2 expectation into Layer 1 soma drive
@@ -2316,6 +2553,51 @@ class DeepPAULAPredictiveSubstrate:
                     10.0,
                 )
 
+        if self.apical_pc_mode and self.W_apical_ctx is not None and self.W_gram_22 is not None and Z2 is not None and T > 3:
+            m1_b = Z1.mean(dim=(0, 1))
+            m2_b = Z2.mean(dim=(0, 1))
+            if not self._mu_init:
+                self.mu_z1.copy_(m1_b)
+                self.mu_z2.copy_(m2_b)
+                self._mu_init = True
+            else:
+                self.mu_z1.mul_(0.95).add_(0.05 * m1_b)
+                self.mu_z2.mul_(0.95).add_(0.05 * m2_b)
+            Z1_c = Z1 - self.mu_z1.view(1, 1, self.h1_dim)
+            Z2_c = Z2 - self.mu_z2.view(1, 1, self.h2_dim)
+            C2_c, t_s = self._causal_context_trace(Z2_c, self.gram_lag)
+            if t_s < T:
+                c2_act = C2_c[:, t_s:, :]
+                a_1 = Z1_c[:, t_s:, :] - (c2_act @ self.W_apical_ctx)
+                e_gram = Z2_c[:, t_s:, :] - (c2_act @ self.W_gram_22)
+                n_act = float(max(1, (T - t_s) * B))
+                if learn_hidden:
+                    if mod2 is not None and self.R_apical_ctx is not None:
+                        mod2[t_s:] += (0.8 * e_gram + 0.8 * (a_1 @ self.R_apical_ctx.T)).permute(1, 0, 2)
+                    if self.apical_burst_gain > 0.0:
+                        burst_g = 1.0 + self.apical_burst_gain * torch.tanh(
+                            a_1.norm(dim=2, keepdim=True) / float(np.sqrt(float(max(1, self.h1_dim))))
+                        )
+                        mod1[t_s:] = mod1[t_s:] * burst_g.permute(1, 0, 2)
+                if learn_pred:
+                    cf = c2_act.reshape(-1, self.h2_dim)
+                    ga = (cf.T @ a_1.reshape(-1, self.h1_dim)) / n_act
+                    self.v_apical_ctx = 0.90 * self.v_apical_ctx + 0.10 * (ga * ga)
+                    sa = ga / (torch.sqrt(self.v_apical_ctx) + 1e-3)
+                    self.W_apical_ctx = torch.clamp(
+                        self.W_apical_ctx + float(self.eta_pred) * 1.5 * float(lr_scale) * (sa - self.wd_pred * self.W_apical_ctx),
+                        -10.0,
+                        10.0,
+                    )
+                    gg = (cf.T @ e_gram.reshape(-1, self.h2_dim)) / n_act
+                    self.v_gram_22 = 0.90 * self.v_gram_22 + 0.10 * (gg * gg)
+                    sg = gg / (torch.sqrt(self.v_gram_22) + 1e-3)
+                    self.W_gram_22 = torch.clamp(
+                        self.W_gram_22 + float(self.eta_pred) * 1.5 * float(lr_scale) * (sg - self.wd_pred * self.W_gram_22),
+                        -10.0,
+                        10.0,
+                    )
+
         m_mag = 0.0
         if learn_hidden:
             m1 = self.layer1.update_from_mod_seq(
@@ -2413,8 +2695,12 @@ class DeepPAULAPredictiveSubstrate:
         xb_c: torch.Tensor,
         t_cue: int,
         feedback_gain: float,
+        lesion_mode: Optional[str] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, _ = xb_true.shape
+        dis_rec = lesion_mode == "no_rec"
+        nl_ov = "none" if lesion_mode == "linear_dendrites" else None
+        td_active = bool(self.top_down_enabled and lesion_mode != "no_topdown")
         if self.layer1._dirty_bins or self.layer1._w_bin is None:
             self.layer1._rebuild_delay_bins()
         w_bin1 = self.layer1._w_bin
@@ -2450,8 +2736,11 @@ class DeepPAULAPredictiveSubstrate:
         a1 = torch.zeros((B, self.h1_dim), dtype=torch.float32, device=self.device)
         Ih1 = torch.zeros((B,), dtype=torch.float32, device=self.device)
         z1 = torch.zeros((B, self.h1_dim), dtype=torch.float32, device=self.device)
+        gd1_t = self.layer1._branch_decays() if self.layer1.n_branches > 1 else None
+        gd1_v = gd1_t.view(1, 1, self.layer1.n_branches) if gd1_t is not None else None
         v_br1 = torch.zeros((B, self.h1_dim, self.layer1.n_branches), dtype=torch.float32, device=self.device) if self.layer1.n_branches > 1 else None
 
+        ctx_lags = self._context_lags(T, self.gram_lag) if self.apical_pc_mode else []
         if self.use_hierarchy and self.layer2 is not None:
             S2 = torch.zeros((B, self.h2_dim), dtype=torch.float32, device=self.device)
             O2_p = torch.zeros((B, self.h2_dim), dtype=torch.float32, device=self.device)
@@ -2459,6 +2748,9 @@ class DeepPAULAPredictiveSubstrate:
             a2 = torch.zeros((B, self.h2_dim), dtype=torch.float32, device=self.device)
             Ih2 = torch.zeros((B,), dtype=torch.float32, device=self.device)
             z2 = torch.zeros((B, self.h2_dim), dtype=torch.float32, device=self.device)
+            Z2_hist = torch.zeros((B, T, self.h2_dim), dtype=torch.float32, device=self.device) if self.apical_pc_mode else None
+            gd2_t = self.layer2._branch_decays() if self.layer2.n_branches > 1 else None
+            gd2_v = gd2_t.view(1, 1, self.layer2.n_branches) if gd2_t is not None else None
             v_br2 = torch.zeros((B, self.h2_dim, self.layer2.n_branches), dtype=torch.float32, device=self.device) if self.layer2.n_branches > 1 else None
 
         for t in range(T):
@@ -2467,14 +2759,20 @@ class DeepPAULAPredictiveSubstrate:
                 I1_c += X_sim[:, t - k, :] @ w_bin1[k]
             if self.layer1.n_branches > 1 and v_br1 is not None:
                 d_br1 = I1_c.view(B, self.h1_dim, self.layer1.n_branches)
-                v_br1 = float(self.cfg1.dendritic_decay) * v_br1 + d_br1 if float(self.cfg1.dendritic_decay) > 0.0 else d_br1
-                I1, _, _ = self.layer1._activate_dendritic_tensor(v_br1)
+                v_br1 = gd1_v * v_br1 + (1.0 - gd1_v) * d_br1 if gd1_v is not None else d_br1
+                I1, _, _ = self.layer1._activate_dendritic_tensor(v_br1, nonlin_override=nl_ov)
             else:
                 I1 = I1_c
-            if self.layer1.W_rec is not None:
+            if (not dis_rec) and self.layer1.W_rec is not None:
                 I1 = I1 + (O1_p @ self.layer1.W_rec)
-            if self.top_down_enabled and self.W_td_21 is not None and t > 0:
-                I1 = I1 + self.td_feedback_gain * torch.tanh(z2 @ self.W_td_21)
+            if td_active and t > 0:
+                if self.apical_pc_mode and self.W_apical_ctx is not None and Z2_hist is not None and t >= t_cue and ctx_lags:
+                    avail = [Z2_hist[:, t - lg, :] for lg in ctx_lags if (t - lg) >= 0]
+                    if avail:
+                        c2_t = torch.stack(avail, dim=0).mean(dim=0) - self.mu_z2.view(1, self.h2_dim)
+                        I1 = I1 + self.td_imag_gain * torch.tanh(c2_t @ self.W_apical_ctx)
+                elif (not self.apical_pc_mode) and self.W_td_21 is not None:
+                    I1 = I1 + self.td_feedback_gain * torch.tanh(z2 @ self.W_td_21)
 
             a1 = float(self.cfg1.sfa_decay) * a1 + float(self.cfg1.sfa_inc) * O1_p
             Ih1 = float(self.cfg1.beta_inh) * Ih1 + (1.0 - float(self.cfg1.beta_inh)) * O1_p.mean(dim=1)
@@ -2501,11 +2799,11 @@ class DeepPAULAPredictiveSubstrate:
                     I2_c += O1_auto[:, t - k, :] @ w_bin2[k]
                 if self.layer2.n_branches > 1 and v_br2 is not None:
                     d_br2 = I2_c.view(B, self.h2_dim, self.layer2.n_branches)
-                    v_br2 = float(self.cfg2.dendritic_decay) * v_br2 + d_br2 if float(self.cfg2.dendritic_decay) > 0.0 else d_br2
-                    I2, _, _ = self.layer2._activate_dendritic_tensor(v_br2)
+                    v_br2 = gd2_v * v_br2 + (1.0 - gd2_v) * d_br2 if gd2_v is not None else d_br2
+                    I2, _, _ = self.layer2._activate_dendritic_tensor(v_br2, nonlin_override=nl_ov)
                 else:
                     I2 = I2_c
-                if self.layer2.W_rec is not None:
+                if (not dis_rec) and self.layer2.W_rec is not None:
                     I2 = I2 + (O2_p @ self.layer2.W_rec)
                 a2 = float(self.cfg2.sfa_decay) * a2 + float(self.cfg2.sfa_inc) * O2_p
                 Ih2 = float(self.cfg2.beta_inh) * Ih2 + (1.0 - float(self.cfg2.beta_inh)) * O2_p.mean(dim=1)
@@ -2524,6 +2822,8 @@ class DeepPAULAPredictiveSubstrate:
                 tl2 = torch.where(f2, torch.full_like(tl2, float(t)), tl2)
                 O2_p = O2_c
                 z2 = self.z2_decay * z2 + (1.0 - self.z2_decay) * O2_c
+                if Z2_hist is not None:
+                    Z2_hist[:, t, :] = z2
                 z_cat = torch.cat([z1, z2], dim=1)
             else:
                 z_cat = z1
@@ -2579,6 +2879,7 @@ class DeepPAULAPredictiveSubstrate:
         batch_size: int = 32,
         cue_override_np: Optional[np.ndarray] = None,
         oddball_future_np: Optional[np.ndarray] = None,
+        lesion_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Evaluate closed-loop multi-step autonomous imagination after t = cue_ticks (0% labels)."""
         x_full = torch.from_numpy(np.asarray(X_np, dtype=np.float32))
@@ -2592,7 +2893,9 @@ class DeepPAULAPredictiveSubstrate:
         for s0 in range(0, len(x_full), batch_size):
             xb_true = x_full[s0 : s0 + batch_size].to(self.device)
             xb_c = x_cue[s0 : s0 + batch_size].to(self.device)
-            X_pred_auto, O1_auto, _ = self._run_closed_loop_batch(xb_true, xb_c, t_cue, feedback_gain)
+            X_pred_auto, O1_auto, _ = self._run_closed_loop_batch(
+                xb_true, xb_c, t_cue, feedback_gain, lesion_mode=lesion_mode
+            )
             preds.append(X_pred_auto[:, t_cue:, :].cpu())
             trues.append(xb_true[:, t_cue:, :].cpu())
             rates.append(float(O1_auto[:, t_cue:, :].mean().item()))
@@ -2628,11 +2931,13 @@ class DeepPAULAPredictiveSubstrate:
         batch_size: int = 32,
         lesion_mode: Optional[str] = None,
     ) -> Dict[str, np.ndarray]:
-        """Return label-free per-sample and per-tick local E_dir surprise MSE traces."""
+        """Return label-free per-sample and per-tick local E_dir and apical/L2 surprise MSE traces."""
         x_t = torch.from_numpy(np.asarray(X_np, dtype=np.float32))
         h1 = self.horizons[0]
         w_h1 = self.W_pred_h[h1]
-        per_tick_list, per_td_list = [], []
+        per_tick_list, per_td_list, per_ap_list, per_gr_list = [], [], [], []
+        per_ap_cos_list, per_gr_cos_list = [], []
+        td_active = lesion_mode != "no_topdown"
         for s0 in range(0, len(x_t), batch_size):
             xb = x_t[s0 : s0 + batch_size].to(self.device)
             Z_cat, _, _, Z1, Z2 = self._forward_hierarchical(
@@ -2640,15 +2945,49 @@ class DeepPAULAPredictiveSubstrate:
             )
             E_dir = xb[:, h1:, :] - (Z_cat[:, :-h1, :] @ w_h1)
             per_tick_list.append((E_dir * E_dir).mean(dim=2).cpu().numpy())
-            if self.use_hierarchy and self.W_td_21 is not None and Z2 is not None and lesion_mode != "no_topdown":
+            if self.use_hierarchy and self.W_td_21 is not None and Z2 is not None and td_active:
                 E_td = Z1[:, 1:, :] - (Z2[:, :-1, :] @ self.W_td_21)
                 per_td_list.append((E_td * E_td).mean(dim=2).cpu().numpy())
+            if self.apical_pc_mode and self.W_apical_ctx is not None and self.W_gram_22 is not None and Z2 is not None:
+                T_b = int(xb.shape[1])
+                ap_m = torch.zeros((len(xb), T_b), dtype=torch.float32, device=self.device)
+                gr_m = torch.zeros((len(xb), T_b), dtype=torch.float32, device=self.device)
+                ap_c = torch.zeros((len(xb), T_b), dtype=torch.float32, device=self.device)
+                gr_c = torch.zeros((len(xb), T_b), dtype=torch.float32, device=self.device)
+                if td_active and T_b > 3:
+                    Z1_c = Z1 - self.mu_z1.view(1, 1, self.h1_dim)
+                    Z2_c = Z2 - self.mu_z2.view(1, 1, self.h2_dim)
+                    C2_c, t_s = self._causal_context_trace(Z2_c, self.gram_lag)
+                    if t_s < T_b:
+                        z1h = C2_c[:, t_s:, :] @ self.W_apical_ctx
+                        z2h = C2_c[:, t_s:, :] @ self.W_gram_22
+                        a_1 = Z1_c[:, t_s:, :] - z1h
+                        e_gr = Z2_c[:, t_s:, :] - z2h
+                        ap_m[:, t_s:] = (a_1 * a_1).mean(dim=2)
+                        gr_m[:, t_s:] = (e_gr * e_gr).mean(dim=2)
+                        ap_c[:, t_s:] = 1.0 - F.cosine_similarity(Z1_c[:, t_s:, :], z1h, dim=2, eps=1e-6)
+                        gr_c[:, t_s:] = 1.0 - F.cosine_similarity(Z2_c[:, t_s:, :], z2h, dim=2, eps=1e-6)
+                per_ap_list.append(ap_m[:, 1:].cpu().numpy())
+                per_gr_list.append(gr_m[:, 1:].cpu().numpy())
+                per_ap_cos_list.append(ap_c[:, 1:].cpu().numpy())
+                per_gr_cos_list.append(gr_c[:, 1:].cpu().numpy())
         per_tick = np.concatenate(per_tick_list, axis=0)
         res = {"per_tick_mse": per_tick, "per_sample_mse": per_tick.mean(axis=1)}
         if per_td_list:
             ptd = np.concatenate(per_td_list, axis=0)
             res["per_tick_td_mse"] = ptd
             res["per_sample_td_mse"] = ptd.mean(axis=1)
+        if per_ap_list:
+            pap = np.concatenate(per_ap_list, axis=0)
+            pgr = np.concatenate(per_gr_list, axis=0)
+            pap_c = np.concatenate(per_ap_cos_list, axis=0)
+            pgr_c = np.concatenate(per_gr_cos_list, axis=0)
+            res["apical_mmn_mse"] = pap
+            res["l2_gram_mmn_mse"] = pgr
+            res["apical_mmn_cos"] = pap_c
+            res["l2_gram_mmn_cos"] = pgr_c
+            res["combined_hier_mmn"] = pap + pgr
+            res["combined_hier_cos_mmn"] = pap_c + pgr_c
         return res
 
     @torch.no_grad()
@@ -2687,7 +3026,14 @@ class CrossModalPAULASubstrate:
         p_drop_mod: float = 0.35,
         use_hub: bool = True,
         balanced_v2: bool = False,
+        contrastive_lpl_v3: bool = False,
+        z_fast_decay: float = 0.35,
+        z_slow_decay: float = 0.85,
+        cl_temp: float = 0.20,
+        cl_weight: float = 0.25,
+        lpl_hub_decorr: float = 0.25,
         n_branches: Optional[int] = None,
+        dendritic_nonlin: Optional[str] = None,
         seed: int = 11,
         device: Optional[torch.device] = None,
     ):
@@ -2700,7 +3046,13 @@ class CrossModalPAULASubstrate:
         self.z_decay = float(z_decay)
         self.p_drop_mod = float(p_drop_mod)
         self.use_hub = bool(use_hub)
-        self.balanced_v2 = bool(balanced_v2)
+        self.contrastive_lpl_v3 = bool(contrastive_lpl_v3 and use_hub)
+        self.balanced_v2 = bool(balanced_v2 or self.contrastive_lpl_v3)
+        self.z_fast_decay = float(z_fast_decay)
+        self.z_slow_decay = float(z_slow_decay)
+        self.cl_temp = max(0.05, float(cl_temp))
+        self.cl_weight = float(cl_weight)
+        self.lpl_hub_decorr = float(lpl_hub_decorr)
         n_br = int(n_branches) if n_branches is not None else (2 if self.balanced_v2 else 1)
         self.device = device if device is not None else torch.device("cpu")
         self.rng = np.random.default_rng(seed + 42)
@@ -2752,7 +3104,11 @@ class CrossModalPAULASubstrate:
         self.cfg_hub.input_shunt_norm = True
         self.cfg_hub.input_shunt_eps = 0.04
         self.cfg_hub.n_branches = n_br
-        self.cfg_hub.dendritic_nonlin = "nmda_plateau" if (self.balanced_v2 and n_br > 1) else "none"
+        self.cfg_hub.dendritic_nonlin = (
+            str(dendritic_nonlin)
+            if dendritic_nonlin is not None
+            else ("bipolar_nmda" if (self.contrastive_lpl_v3 and n_br > 1) else ("nmda_plateau" if (self.balanced_v2 and n_br > 1) else "none"))
+        )
         self.cfg_hub.dendritic_decay = 0.30 if (self.balanced_v2 and n_br > 1) else 0.0
         if self.use_hub:
             self.hub: Optional[PAULASpikingLayer] = PAULASpikingLayer(
@@ -2798,6 +3154,10 @@ class CrossModalPAULASubstrate:
     @torch.no_grad()
     def _trace(self, O_seq: torch.Tensor) -> torch.Tensor:
         return DeepPAULAPredictiveSubstrate._causal_trace(O_seq, self.z_decay)
+
+    @torch.no_grad()
+    def _hub_slow(self, zh: torch.Tensor) -> torch.Tensor:
+        return zh
 
     @torch.no_grad()
     def _update_pred_head(
@@ -2916,9 +3276,59 @@ class CrossModalPAULASubstrate:
                     zp_c = zp - zp.mean(dim=0, keepdim=True)
                     e_rec_align = (z_opp_c - zp_c) * drop_any
                     retro_h = retro_h + 0.15 * e_rec_align
+
+                retro_h_enc = retro_h
+                if self.contrastive_lpl_v3 and B > 1 and (self.cl_weight > 0.0 or self.lpl_hub_decorr > 0.0):
+                    oa_full = out_a["O_seq"].clone()
+                    ov_full = out_v["O_seq"].clone()
+                    if drop_a.any():
+                        oa_full[drop_a] = oa_f[drop_a] if has_drop else self.aud_enc.forward_sequence(Xa[drop_a], record_traces=False, update_homeo_f_avg=False, training=False)["O_seq"]
+                    if drop_v.any():
+                        ov_full[drop_v] = ov_f[drop_v] if has_drop else self.vis_enc.forward_sequence(Xv[drop_v], record_traces=False, update_homeo_f_avg=False, training=False)["O_seq"]
+                    cat_a_only = torch.cat([oa_full, torch.zeros_like(ov_full)], dim=2)
+                    cat_v_only = torch.cat([torch.zeros_like(oa_full), ov_full], dim=2)
+                    oh_a = self.hub.forward_sequence(cat_a_only, record_traces=False, update_homeo_f_avg=False, training=False)["O_seq"]
+                    oh_v = self.hub.forward_sequence(cat_v_only, record_traces=False, update_homeo_f_avg=False, training=False)["O_seq"]
+                    za = self._trace(oh_a).mean(dim=1)
+                    zv = self._trace(oh_v).mean(dim=1)
+                    zh = zp.mean(dim=1)
+                    std_a = torch.sqrt(za.var(dim=0, unbiased=False) + 1e-2)
+                    std_v = torch.sqrt(zv.var(dim=0, unbiased=False) + 1e-2)
+                    std_h = torch.sqrt(zh.var(dim=0, unbiased=False) + 1e-2)
+                    za_s = torch.clamp((za - za.mean(dim=0, keepdim=True)) / std_a.unsqueeze(0), -4.0, 4.0)
+                    zv_s = torch.clamp((zv - zv.mean(dim=0, keepdim=True)) / std_v.unsqueeze(0), -4.0, 4.0)
+                    zh_s = torch.clamp((zh - zh.mean(dim=0, keepdim=True)) / std_h.unsqueeze(0), -4.0, 4.0)
+
+                    m_inv_a = zv_s - za_s
+                    m_inv_v = za_s - zv_s
+                    m_inv_b = 0.5 * (za_s + zv_s) - zh_s
+                    m_var_a = F.relu(1.0 - std_a).unsqueeze(0) * za_s
+                    m_var_v = F.relu(1.0 - std_v).unsqueeze(0) * zv_s
+                    eye_h = torch.eye(self.hub_dim, dtype=torch.float32, device=self.device)
+                    C_aa = ((za_s.T @ za_s) / float(B)) * (1.0 - eye_h)
+                    C_vv = ((zv_s.T @ zv_s) / float(B)) * (1.0 - eye_h)
+                    C_av = ((za_s.T @ zv_s) / float(B)) * (1.0 - eye_h)
+                    m_dec_a = -0.5 * ((za_s @ C_aa) + (zv_s @ C_av.T))
+                    m_dec_v = -0.5 * ((zv_s @ C_vv) + (za_s @ C_av))
+
+                    m_lpl_a = m_inv_a + 0.25 * m_var_a + self.lpl_hub_decorr * m_dec_a
+                    m_lpl_v = m_inv_v + 0.25 * m_var_v + self.lpl_hub_decorr * m_dec_v
+                    m_lpl_b = m_inv_b + 0.125 * (m_var_a + m_var_v) + 0.5 * self.lpl_hub_decorr * (m_dec_a + m_dec_v)
+                    m_ssl_raw = torch.where(
+                        drop_v.unsqueeze(1),
+                        m_lpl_a,
+                        torch.where(drop_a.unsqueeze(1), m_lpl_v, m_lpl_b),
+                    )
+                    rms_r = torch.sqrt(torch.mean(retro_h * retro_h)) + 1e-6
+                    m_ssl_b = (m_ssl_raw / (torch.sqrt(torch.mean(m_ssl_raw * m_ssl_raw)) + 1e-6)) * (
+                        self.cl_weight * rms_r
+                    )
+                    retro_h_enc = retro_h + 0.35 * m_ssl_b.unsqueeze(1).expand_as(retro_h)
+                    retro_h = retro_h + m_ssl_b.unsqueeze(1).expand_as(retro_h)
+
                 mod_h[:-1] = retro_h.permute(1, 0, 2)
 
-                retro_enc = retro_h @ self.hub.u_i_retro.T  # [B, T-1, 2*enc_dim]
+                retro_enc = retro_h_enc @ self.hub.u_i_retro.T  # [B, T-1, 2*enc_dim]
                 mod_a = torch.zeros((T, B, self.enc_dim), dtype=torch.float32, device=self.device)
                 mod_v = torch.zeros((T, B, self.enc_dim), dtype=torch.float32, device=self.device)
                 mod_a[:-1] = retro_enc[:, :, : self.enc_dim].permute(1, 0, 2)
@@ -2929,7 +3339,7 @@ class CrossModalPAULASubstrate:
                 self.vis_enc.update_from_mod_seq(out_v, mod_v, lr_w=float(self.cfg_enc.eta_post) * float(lr_scale), wd=float(self.cfg_enc.rh_decay), lr_d=float(self.cfg_enc.eta_delay) * float(lr_scale), lr_rec=float(self.cfg_enc.eta_rec) * float(lr_scale))
 
             if learn_pred and T > 1:
-                zf = zp.reshape(-1, self.hub_dim)
+                zf = zp.reshape(-1, zp.shape[2])
                 self.W_pred_A, self.b_pred_A = self._update_pred_head(self.W_pred_A, self.v_pred_A, self.b_pred_A, self.v_b_A, zf, E_a, self.rms_a, lr_scale, use_v2_head=False)
                 self.W_pred_V, self.b_pred_V = self._update_pred_head(self.W_pred_V, self.v_pred_V, self.b_pred_V, self.v_b_V, zf, E_v, self.rms_v, lr_scale, use_v2_head=self.balanced_v2)
             sp = (out_a["mean_spikes"] + out_v["mean_spikes"] + out_h["mean_spikes"]) / 3.0
@@ -3045,8 +3455,8 @@ class CrossModalPAULASubstrate:
                     cross_err = (ea_term + 0.35 * v_cos_err).cpu().numpy()
                 else:
                     cross_err = ((ev * ev).mean(dim=(1, 2)) + (ea * ea).mean(dim=(1, 2))).cpu().numpy()
-                ma = zh_a.mean(dim=1)
-                mv = zh_v.mean(dim=1)
+                ma = self._hub_slow(zh_a).mean(dim=1)
+                mv = self._hub_slow(zh_v).mean(dim=1)
                 ma = ma - ma.mean(dim=1, keepdim=True)
                 mv = mv - mv.mean(dim=1, keepdim=True)
                 cos = (ma * mv).sum(dim=1) / (ma.norm(dim=1) * mv.norm(dim=1) + 1e-8)
@@ -3076,8 +3486,8 @@ class CrossModalPAULASubstrate:
             xvb = xv[s0 : s0 + batch_size].to(self.device)
             zh_a, _, _ = self._hub_from_single_or_both(xab, None)
             zh_v, _, _ = self._hub_from_single_or_both(None, xvb)
-            ca = torch.chunk(zh_a, n_windows, dim=1)
-            cv = torch.chunk(zh_v, n_windows, dim=1)
+            ca = torch.chunk(self._hub_slow(zh_a), n_windows, dim=1)
+            cv = torch.chunk(self._hub_slow(zh_v), n_windows, dim=1)
             va = torch.cat([c.mean(dim=1) for c in ca], dim=1)
             vv = torch.cat([c.mean(dim=1) for c in cv], dim=1)
             va = va - va.mean(dim=1, keepdim=True)
