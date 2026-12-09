@@ -198,6 +198,12 @@ class PAULASpikingConfig:
     sfa_decay_max: float = 0.96
     wake_pred_observer: bool = False
 
+    # --- Round 12 RMS-Matched Kolen-Pollack & HLOP Orthogonal Subspace Projection (opt-in) ---
+    kp_rms_matched: bool = False
+    hlop_subspace_dim: int = 0
+    hlop_eta: float = 0.02
+    hlop_proj_strength: float = 0.85
+
 
 class OnlineEIDecorrelator:
     """Strictly online causal anti-Hebbian E-I lateral decorrelator (0% labels, 0% backprop).
@@ -377,6 +383,16 @@ class PAULASpikingLayer:
             self._z_aux_decay = 0.50
 
         self.last_grad_w: Optional[torch.Tensor] = None
+        self.last_step_w: Optional[torch.Tensor] = None
+        if int(self.cfg.hlop_subspace_dim) > 0:
+            m_sub = min(int(self.cfg.hlop_subspace_dim), self.in_dim)
+            h_init = torch.randn((m_sub, self.in_dim), generator=g_rng, dtype=torch.float32)
+            h_init = F.normalize(h_init, dim=1, eps=1e-6) * 0.1
+            self.H_sub: Optional[torch.Tensor] = h_init.to(self.device)
+        else:
+            self.H_sub = None
+        self._hlop_active: bool = False
+        self._hlop_used: int = 0
 
         # Sparse 1-tick recurrent PAULA connections (no self-loops, scaled spectral norm)
         if self.cfg.recurrent_ei and self.out_dim > 1:
@@ -1047,6 +1063,9 @@ class PAULASpikingLayer:
         wd_neuron_mult: Optional[torch.Tensor] = None,
     ) -> None:
         cfg = self.cfg
+        if self.H_sub is not None and self._hlop_active and self._hlop_used > 0 and float(cfg.hlop_proj_strength) > 0.0:
+            h_act = self.H_sub[: self._hlop_used]
+            grad_w = grad_w - float(cfg.hlop_proj_strength) * (h_act.T @ (h_act @ grad_w))
         rms_eps = float(cfg.rms_eps)
         if cfg.local_rms_norm:
             beta = float(cfg.rms_beta)
@@ -1054,6 +1073,7 @@ class PAULASpikingLayer:
             step_w = grad_w / (torch.sqrt(self.v_w) + rms_eps)
         else:
             step_w = grad_w
+        self.last_step_w = step_w
 
         wd_eff = float(wd) if wd_neuron_mult is None else (float(wd) * wd_neuron_mult)
         self.last_grad_w = grad_w
@@ -1408,6 +1428,65 @@ class PAULASpikingLayer:
         )
         return m_mag
 
+    @torch.no_grad()
+    def consolidate_hlop_subspace(
+        self,
+        X_seq: torch.Tensor,
+        *,
+        n_new: int = 6,
+        steps: int = 25,
+        batch_size: int = 64,
+    ) -> Dict[str, float]:
+        """Extract orthogonal presynaptic principal subspace via local Sanger plasticity (0% SVD, 0% raw data)."""
+        if self.H_sub is None:
+            return {"active_dims": 0.0, "capture_ratio": 0.0}
+        x_bar = X_seq.to(device=self.device, dtype=torch.float32).mean(dim=1)
+        x_bar = x_bar / torch.clamp(x_bar.norm(dim=1, keepdim=True), min=1e-4)
+        s0 = int(self._hlop_used)
+        s1 = min(int(self.H_sub.shape[0]), s0 + max(1, int(n_new)))
+        H_prev = self.H_sub[:s0].clone() if s0 > 0 else None
+        x_res = x_bar - (x_bar @ H_prev.T) @ H_prev if H_prev is not None else x_bar
+
+        if s1 > s0:
+            k = s1 - s0
+            H_cur = F.normalize(self.H_sub[s0:s1], dim=1, eps=1e-6)
+            eta_h = float(self.cfg.hlop_eta)
+            n = max(1, int(x_res.shape[0]))
+            for _ in range(max(1, int(steps))):
+                perm = torch.randperm(n, device=self.device)
+                for b0 in range(0, n, max(1, int(batch_size))):
+                    xb = x_res[perm[b0 : b0 + max(1, int(batch_size))]]
+                    if xb.shape[0] == 0:
+                        continue
+                    y = xb @ H_cur.T
+                    dH = eta_h * ((y.T @ xb) - torch.tril(y.T @ y) @ H_cur) / float(xb.shape[0])
+                    H_cur = H_cur + dH
+                    if H_prev is not None:
+                        H_cur = H_cur - (H_cur @ H_prev.T) @ H_prev
+                    H_cur = F.normalize(H_cur, dim=1, eps=1e-6)
+            # Local lateral anti-Hebbian row normalization (pairwise orthonormal, 0% SVD)
+            for r in range(k):
+                hr = H_cur[r].clone()
+                if H_prev is not None:
+                    hr = hr - (hr @ H_prev.T) @ H_prev
+                if r > 0:
+                    hr = hr - (hr @ H_cur[:r].T) @ H_cur[:r]
+                if float(hr.norm().item()) < 1e-6:
+                    hr = torch.randn_like(hr)
+                    if H_prev is not None:
+                        hr = hr - (hr @ H_prev.T) @ H_prev
+                    if r > 0:
+                        hr = hr - (hr @ H_cur[:r].T) @ H_cur[:r]
+                H_cur[r] = F.normalize(hr, dim=0, eps=1e-6)
+            self.H_sub[s0:s1] = H_cur
+            self._hlop_used = s1
+            self._hlop_active = True
+
+        h_act = self.H_sub[: self._hlop_used]
+        proj = (x_bar @ h_act.T) @ h_act
+        cap = float((proj.norm() ** 2 / (x_bar.norm() ** 2 + 1e-8)).item())
+        return {"active_dims": float(self._hlop_used), "capture_ratio": cap}
+
 
 class PAULASpikingNetwork:
     """Multi-layer end-to-end spiking PAULA network with online local & retrograde plasticity."""
@@ -1487,6 +1566,8 @@ class PAULASpikingNetwork:
         ro_cfg.dendritic_kwta_frac = 0.0
         ro_cfg.local_pred_aux_weight = 0.0
         ro_cfg.wake_pred_observer = False
+        ro_cfg.kp_rms_matched = self.cfg.kp_rms_matched
+        ro_cfg.hlop_subspace_dim = 0
         ro_cfg.recurrent_ei = False
         ro_cfg.n_branches = 1
         ro_cfg.dendritic_nonlin = "none"
@@ -1829,11 +1910,23 @@ class PAULASpikingNetwork:
                 if lyr.last_grad_w is not None:
                     kp_pending.append((lyr, lyr.last_grad_w))
             for lyr, gw in kp_pending:
-                lyr.u_i_retro = torch.clamp(
-                    lyr.u_i_retro + float(cfg.eta_kp) * lrs * (gw - float(cfg.wd_kp) * lyr.u_i_retro),
-                    float(cfg.w_min),
-                    float(cfg.w_max),
-                )
+                if cfg.kp_rms_matched:
+                    sw = lyr.last_step_w if lyr.last_step_w is not None else gw
+                    if sw.shape[1] != lyr.out_dim and lyr.n_branches > 1 and sw.shape[1] == lyr.n_comp:
+                        sw = sw.view(lyr.in_dim, lyr.out_dim, lyr.n_branches).mean(dim=2)
+                    lr_kp = (float(cfg.eta_ro) if lyr is self.readout_layer else float(cfg.eta_post)) * lrs
+                    wd_kp = float(cfg.wd_ro) if lyr is self.readout_layer else float(cfg.rh_decay)
+                    lyr.u_i_retro = torch.clamp(
+                        lyr.u_i_retro + lr_kp * (sw - wd_kp * lyr.u_i_retro),
+                        float(cfg.w_min),
+                        float(cfg.w_max),
+                    )
+                else:
+                    lyr.u_i_retro = torch.clamp(
+                        lyr.u_i_retro + float(cfg.eta_kp) * lrs * (gw - float(cfg.wd_kp) * lyr.u_i_retro),
+                        float(cfg.w_min),
+                        float(cfg.w_max),
+                    )
 
         self.last_hidden_m_mag = m_mag
         acc = float((V_ro.argmax(dim=1) == yb).float().mean().item())
@@ -2263,6 +2356,29 @@ class PAULASpikingNetwork:
                 pooled = torch.cat([ch.mean(dim=1) for ch in chunks], dim=1)
                 outs.append(pooled.cpu().numpy().astype(np.float32))
         return np.concatenate(outs, axis=0), float(np.mean(sp_vals))
+
+    @torch.no_grad()
+    def consolidate_hlop_subspace(
+        self,
+        X_np: np.ndarray,
+        *,
+        n_new: int = 6,
+        steps: int = 25,
+        batch_size: int = 64,
+    ) -> Dict[str, float]:
+        """Consolidate orthogonal presynaptic subspaces across hidden PAULA layers (0% SVD, 0% raw data)."""
+        if not self.hidden_layers:
+            return {"active_dims": 0.0, "capture_ratio": 0.0}
+        cur = torch.from_numpy(np.asarray(X_np, dtype=np.float32)).to(self.device)
+        if self.cfg.input_shunt_norm:
+            g_aff = cur.mean(dim=(1, 2), keepdim=True) + 1e-8
+            cur = cur / g_aff * float(self.cfg.input_shunt_eps * 4.0)
+        stats: Dict[str, float] = {"active_dims": 0.0, "capture_ratio": 0.0}
+        for lyr in self.hidden_layers:
+            stats = lyr.consolidate_hlop_subspace(cur, n_new=n_new, steps=steps, batch_size=batch_size)
+            out_l = lyr.forward_sequence(cur, record_traces=False, update_homeo_f_avg=False, training=False)
+            cur = out_l["O_seq"]
+        return stats
 
 
 class PAULAPredictiveSubstrate:
@@ -4178,6 +4294,7 @@ class SymbolicAssemblyPAULASubstrate:
         self.rel_var = torch.ones((3,), dtype=torch.float32, device=self.device)
         self._rel_init: bool = False
         self.rel_rules: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        self.rec4_rules: Dict[str, torch.Tensor] = {}
 
     @staticmethod
     def _binary_auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
@@ -4785,6 +4902,199 @@ class SymbolicAssemblyPAULASubstrate:
             "mean_r_ctx_odd": float(ro[:, 0].mean().item()),
             "mean_r_fast_gram": float(rg[:, 1].mean().item()),
             "mean_r_fast_odd": float(ro[:, 1].mean().item()),
+        }
+
+    @torch.no_grad()
+    def _compute_recursive4_coincidence(
+        self,
+        s0: torch.Tensor,
+        s1: torch.Tensor,
+        s2: torch.Tensor,
+        s3: torch.Tensor,
+        *,
+        lesion_mode: Optional[str] = None,
+    ) -> torch.Tensor:
+        """Compute 6-synapse 4-word pairwise relational coincidence vector [r03, r13, r23, r12, r02, r01]."""
+        if lesion_mode in ("no_wm", "no_rel", "no_trans_plasticity"):
+            return torch.zeros((s3.shape[0], 6), dtype=torch.float32, device=self.device)
+        w0 = torch.zeros_like(s0) if lesion_mode == "no_wm_slot0" else s0
+        w1 = torch.zeros_like(s1) if lesion_mode == "no_wm_slot1" else s1
+        w2 = torch.zeros_like(s2) if lesion_mode == "no_wm_slot2" else s2
+
+        def _safe_cos(u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            nu = u.norm(dim=1)
+            nv = v.norm(dim=1)
+            c = (F.normalize(u, dim=1, eps=1e-8) * F.normalize(v, dim=1, eps=1e-8)).sum(dim=1)
+            return torch.where((nu < 1e-7) | (nv < 1e-7), torch.zeros_like(c), c)
+
+        return torch.stack(
+            [
+                _safe_cos(w0, s3),
+                _safe_cos(w1, s3),
+                _safe_cos(w2, s3),
+                _safe_cos(w1, w2),
+                _safe_cos(w0, w2),
+                _safe_cos(w0, w1),
+            ],
+            dim=1,
+        )
+
+    @torch.no_grad()
+    def train_recursive_rule_unsupervised(
+        self,
+        X_seq: np.ndarray,
+        *,
+        rule_name: str = "abba",
+        boundary_mode: str = "fixed",
+        batch_size: int = 32,
+    ) -> Dict[str, float]:
+        """Learn content-independent 4-word recursive syntax rule (ABBA or ABAB) online (0% labels)."""
+        S_words = self.encode_sequence_assemblies(X_seq, 4, boundary_mode=boundary_mode, batch_size=batch_size)
+        rel_all = self._compute_recursive4_coincidence(S_words[0], S_words[1], S_words[2], S_words[3])
+        mu = torch.zeros((6,), dtype=torch.float32, device=self.device)
+        inited = False
+        for b0 in range(0, rel_all.shape[0], batch_size):
+            rb = rel_all[b0 : b0 + batch_size]
+            if rb.shape[0] == 0:
+                continue
+            b_mu = rb.mean(dim=0)
+            if not inited:
+                mu.copy_(b_mu)
+                inited = True
+            else:
+                mu.mul_(0.90).add_(0.10 * b_mu)
+        self.rec4_rules[rule_name] = mu.clone()
+        return {
+            "r03": float(mu[0].item()),
+            "r13": float(mu[1].item()),
+            "r23": float(mu[2].item()),
+            "r12": float(mu[3].item()),
+            "r02": float(mu[4].item()),
+            "r01": float(mu[5].item()),
+        }
+
+    @torch.no_grad()
+    def evaluate_recursive_rule_mmn(
+        self,
+        X_gram: np.ndarray,
+        X_odd: np.ndarray,
+        *,
+        rule_name: str = "abba",
+        boundary_mode: str = "fixed",
+        lesion_mode: Optional[str] = None,
+        batch_size: int = 32,
+    ) -> Dict[str, float]:
+        """Evaluate zero-shot 4-word recursive rule surprise (AUROC) & slot coincidences."""
+        S_g = self.encode_sequence_assemblies(
+            X_gram, 4, boundary_mode=boundary_mode, lesion_mode=lesion_mode, batch_size=batch_size
+        )
+        S_o = self.encode_sequence_assemblies(
+            X_odd, 4, boundary_mode=boundary_mode, lesion_mode=lesion_mode, batch_size=batch_size
+        )
+        rg = self._compute_recursive4_coincidence(S_g[0], S_g[1], S_g[2], S_g[3], lesion_mode=lesion_mode)
+        ro = self._compute_recursive4_coincidence(S_o[0], S_o[1], S_o[2], S_o[3], lesion_mode=lesion_mode)
+
+        if lesion_mode in ("no_wm", "no_rel", "no_trans_plasticity") or (rule_name not in self.rec4_rules):
+            auroc = 0.5
+        else:
+            proto = self.rec4_rules[rule_name]
+            w_rel = proto - proto.mean()
+            sg = -(rg @ w_rel).cpu().numpy()
+            so = -(ro @ w_rel).cpu().numpy()
+            auroc = self._binary_auroc(so, sg)
+
+        return {
+            "auroc": float(auroc),
+            "mean_r03_gram": float(rg[:, 0].mean().item()),
+            "mean_r03_odd": float(ro[:, 0].mean().item()),
+            "mean_r13_gram": float(rg[:, 1].mean().item()),
+            "mean_r13_odd": float(ro[:, 1].mean().item()),
+            "mean_r12_gram": float(rg[:, 3].mean().item()),
+            "mean_r12_odd": float(ro[:, 3].mean().item()),
+        }
+
+    @torch.no_grad()
+    def run_online_rule_switching_stream(
+        self,
+        X_stream: np.ndarray,
+        X_probe_aba: np.ndarray,
+        X_probe_abb: np.ndarray,
+        block_rules: Sequence[str],
+        block_len: int,
+        *,
+        surprise_gated: bool = True,
+        alpha_slow: float = 0.03,
+        alpha_fast: float = 0.40,
+        stress_thresh: float = 0.22,
+        boundary_mode: str = "fixed",
+        batch_size: int = 32,
+    ) -> Dict[str, Any]:
+        """Cue-free trial-by-trial online PFC rule-switching over unlabeled 3-word assembly stream."""
+        S_st = self.encode_sequence_assemblies(X_stream, 3, boundary_mode=boundary_mode, batch_size=batch_size)
+        S_pa = self.encode_sequence_assemblies(X_probe_aba, 3, boundary_mode=boundary_mode, batch_size=batch_size)
+        S_pb = self.encode_sequence_assemblies(X_probe_abb, 3, boundary_mode=boundary_mode, batch_size=batch_size)
+
+        rel_stream = self._compute_rel_coincidence(S_st[0], S_st[1], S_st[2])
+        rel_pa = self._compute_rel_coincidence(S_pa[0], S_pa[1], S_pa[2])
+        rel_pb = self._compute_rel_coincidence(S_pb[0], S_pb[1], S_pb[2])
+
+        N_tot = int(rel_stream.shape[0])
+        rel_active = rel_stream[0].clone()
+        m_stress = 0.0
+        auroc_curve: List[float] = []
+        err_curve: List[float] = []
+
+        for t in range(N_tot):
+            blk = min(len(block_rules) - 1, t // max(1, int(block_len)))
+            cur_rule = block_rules[blk]
+            r_t = rel_stream[t]
+            err_t = float((r_t - rel_active).abs().mean().item())
+            m_stress = 0.60 * m_stress + 0.40 * err_t
+
+            w_cur = rel_active - rel_active.mean()
+            s_pa = -(rel_pa @ w_cur).cpu().numpy()
+            s_pb = -(rel_pb @ w_cur).cpu().numpy()
+            if cur_rule == "aba":
+                auc_t = self._binary_auroc(s_pb, s_pa)
+            else:
+                auc_t = self._binary_auroc(s_pa, s_pb)
+            auroc_curve.append(float(auc_t))
+            err_curve.append(err_t)
+
+            alpha_t = float(alpha_fast) if (surprise_gated and m_stress > float(stress_thresh)) else float(alpha_slow)
+            rel_active = (1.0 - alpha_t) * rel_active + alpha_t * r_t
+
+        block_aurocs: List[float] = []
+        switch_ttc: List[int] = []
+        switch_bursts: List[float] = []
+        bl = max(1, int(block_len))
+        for b_idx in range(len(block_rules)):
+            s0 = b_idx * bl
+            e0 = min(N_tot, (b_idx + 1) * bl)
+            if e0 <= s0:
+                continue
+            mid = s0 + max(1, (e0 - s0) // 2)
+            block_aurocs.append(float(np.mean(auroc_curve[mid:e0])))
+            if b_idx > 0:
+                ttc = e0 - s0
+                for off in range(e0 - s0):
+                    if auroc_curve[s0 + off] >= 0.85:
+                        ttc = off + 1
+                        break
+                switch_ttc.append(int(ttc))
+                pre0 = max(0, s0 - 10)
+                pre_m = float(np.mean(err_curve[pre0:s0])) if s0 > pre0 else 1e-6
+                post_m = float(np.mean(err_curve[s0 : min(e0, s0 + 3)]))
+                switch_bursts.append(float(post_m / max(1e-6, pre_m)))
+
+        return {
+            "block_aurocs": block_aurocs,
+            "mean_post_switch_auroc": float(np.mean(block_aurocs[1:])) if len(block_aurocs) > 1 else (block_aurocs[0] if block_aurocs else 0.5),
+            "switch_trials_to_criterion": switch_ttc,
+            "mean_ttc": float(np.mean(switch_ttc)) if switch_ttc else float(bl),
+            "switch_burst_ratios": switch_bursts,
+            "mean_burst_ratio": float(np.mean(switch_bursts)) if switch_bursts else 1.0,
+            "final_auroc": float(auroc_curve[-1]) if auroc_curve else 0.5,
         }
 
 

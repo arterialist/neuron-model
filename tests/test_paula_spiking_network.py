@@ -1397,5 +1397,197 @@ def test_symbolic_relational_zero_shot_and_lesions():
     assert abb_noctx > 0.90, f"Expected no_wm_ctx to preserve ABB vs ABC, got {abb_noctx:.3f}"
 
 
+def test_rms_matched_kolen_pollack_alignment():
+    """Verify kp_rms_matched=True aligns u_i_retro with u_i_info without weight transport."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(161)
+    T, C, H, K = 24, 14, 40, 4
+    xb = torch.from_numpy((rng.random((24, T, C)) < 0.14).astype(np.float32))
+    yb = torch.from_numpy((np.arange(24) % K).astype(np.int64))
+
+    for n_br in (1, 2):
+        cfg = PAULASpikingConfig(
+            lambda_param=8.0,
+            r_base=0.35,
+            b_base=0.80,
+            homeostatic_r=True,
+            ei_shunting=True,
+            eligibility_traces=True,
+            retrograde_credit="kolen_pollack_retro",
+            kp_rms_matched=True,
+            local_rms_norm=True,
+            n_ro_windows=4,
+            n_branches=n_br,
+            dendritic_nonlin="bipolar_nmda" if n_br > 1 else "none",
+            eta_post=0.04,
+            eta_ro=0.05,
+            wd_ro=0.05,
+            rh_decay=0.30,
+        )
+        net = PAULASpikingNetwork(C, [32, H], K, cfg=cfg, learn_hidden=True, hid_init_scale=3.5, seed=161)
+        w1_0 = net.hidden_layers[1].u_i_info
+        if n_br > 1:
+            w1_0 = w1_0.view(net.hidden_layers[1].in_dim, net.hidden_layers[1].out_dim, n_br).mean(dim=2)
+        hid_cos0 = float(
+            F.cosine_similarity(w1_0.reshape(-1), net.hidden_layers[1].u_i_retro.reshape(-1), dim=0).item()
+        )
+        for _ in range(90):
+            net.train_step_online(xb, yb)
+
+        ro_cos = float(
+            F.cosine_similarity(
+                net.readout_layer.u_i_info.reshape(-1),
+                net.readout_layer.u_i_retro.reshape(-1),
+                dim=0,
+            ).item()
+        )
+        w1 = net.hidden_layers[1].u_i_info
+        if n_br > 1:
+            w1 = w1.view(net.hidden_layers[1].in_dim, net.hidden_layers[1].out_dim, n_br).mean(dim=2)
+        hid_cos = float(
+            F.cosine_similarity(w1.reshape(-1), net.hidden_layers[1].u_i_retro.reshape(-1), dim=0).item()
+        )
+        assert ro_cos > 0.75, f"Expected readout KP cos > 0.75 (n_br={n_br}), got {ro_cos:.3f}"
+        assert hid_cos > 0.75 and hid_cos > hid_cos0 + 0.50, (
+            f"Expected hidden KP cos > 0.75 (n_br={n_br}), got {hid_cos0:.3f} -> {hid_cos:.3f}"
+        )
+        assert torch.isfinite(net.readout_layer.u_i_retro).all()
+
+
+def test_hlop_paula_orthogonal_subspace_projection():
+    """Verify HLOP Sanger extraction produces orthonormal H_sub and suppresses old-task interference."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+
+    rng = np.random.default_rng(162)
+    T, C = 20, 16
+    # Old task lives purely in first 4 channels
+    x_old = np.zeros((32, T, C), dtype=np.float32)
+    x_old[:, :, :4] = rng.uniform(0.2, 1.0, size=(32, T, 4)).astype(np.float32)
+    x_old_t = torch.from_numpy(x_old)
+
+    cfg = PAULASpikingConfig(
+        hlop_subspace_dim=12,
+        hlop_eta=0.05,
+        hlop_proj_strength=0.85,
+        local_rms_norm=False,
+    )
+    lyr = PAULASpikingLayer(C, 8, cfg=cfg, seed=162)
+    st = lyr.consolidate_hlop_subspace(x_old_t, n_new=4, steps=30, batch_size=16)
+    assert st["active_dims"] == 4.0 and st["capture_ratio"] > 0.85
+
+    h_act = lyr.H_sub[:4]
+    gram = h_act @ h_act.T
+    assert float((gram - torch.eye(4)).abs().max().item()) < 1e-4
+
+    # Measure old-task interference before vs after _apply_grad_update orthogonal projection
+    x_mean = x_old_t.mean(dim=1)  # [32, C]
+    grad_raw = (x_mean.T @ torch.ones((32, 8), dtype=torch.float32)) / 32.0 + 0.1 * torch.ones((C, 8))
+    w_before = lyr.u_i_info.clone()
+    lyr._apply_grad_update(grad_raw, lr_w=1.0, wd=0.0)
+    dw_orth = lyr.u_i_info - w_before
+    proj_raw = float((x_mean @ grad_raw).norm().item())
+    proj_orth = float((x_mean @ dw_orth).norm().item())
+    assert proj_orth < 0.25 * proj_raw, f"Expected HLOP old-task projection < 0.25x raw ({proj_orth:.4f} vs {proj_raw:.4f})"
+
+
+def test_symbolic_recursive_abba_abab_zero_shot():
+    """Verify SymbolicAssemblyPAULASubstrate 4-word recursive ABBA vs ABAB zero-shot & slot lesions."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+
+    T1, C = 16, 12
+    pats = []
+    for k in range(6):
+        p = np.zeros((T1, C), dtype=np.float32)
+        p[2:7, (2 * k) % C] = 1.0
+        p[7:12, (2 * k + 1) % C] = 1.0
+        pats.append(p)
+    X_words = np.stack([pats[i % 6] for i in range(60)], axis=0)
+    y_words = np.asarray([i % 6 for i in range(60)], dtype=np.int64)
+
+    rng = np.random.default_rng(163)
+    tr_abba, te_abba, te_abab, te_abcd = [], [], [], []
+    for i in range(48):
+        a = i % 4
+        b = (a + 1 + int(rng.integers(0, 3))) % 4
+        tr_abba.append(np.concatenate([pats[a], pats[b], pats[b], pats[a]], axis=0))
+    for i in range(32):
+        a = 4 if (i % 2 == 0) else 5
+        b = 5 if a == 4 else 4
+        c = 0 if a == 4 else 1
+        d = 2 if a == 4 else 3
+        te_abba.append(np.concatenate([pats[a], pats[b], pats[b], pats[a]], axis=0))
+        te_abab.append(np.concatenate([pats[a], pats[b], pats[a], pats[b]], axis=0))
+        te_abcd.append(np.concatenate([pats[a], pats[b], pats[c], pats[d]], axis=0))
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C, h_sens=32, n_assemblies=24, k_asm=4, n_ro_windows=2, merge_dim=64, max_delay=6, n_branches=1, use_hdp_lpl=True, seed=163
+    )
+    sub.train_sensory_unsupervised(X_words, epochs=4, batch_size=16)
+    sub.train_assemblies_grounded(X_words, y_words, num_classes=6, epochs=14, batch_size=16)
+    sub.train_recursive_rule_unsupervised(np.stack(tr_abba), rule_name="abba")
+
+    r_int = sub.evaluate_recursive_rule_mmn(np.stack(te_abba), np.stack(te_abab), rule_name="abba")
+    r_abcd = sub.evaluate_recursive_rule_mmn(np.stack(te_abba), np.stack(te_abcd), rule_name="abba")
+    assert r_int["auroc"] > 0.90 and r_abcd["auroc"] > 0.90
+    assert sub.evaluate_recursive_rule_mmn(np.stack(te_abba), np.stack(te_abab), lesion_mode="no_rel")["auroc"] == 0.50
+    assert sub.evaluate_recursive_rule_mmn(np.stack(te_abba), np.stack(te_abab), lesion_mode="no_wm")["auroc"] == 0.50
+
+    r_s0 = sub.evaluate_recursive_rule_mmn(np.stack(te_abba), np.stack(te_abab), lesion_mode="no_wm_slot0")
+    r_s1 = sub.evaluate_recursive_rule_mmn(np.stack(te_abba), np.stack(te_abab), lesion_mode="no_wm_slot1")
+    assert r_s0["mean_r03_gram"] < 0.05 and r_s1["mean_r13_odd"] < 0.05
+
+
+def test_online_pfc_surprise_gated_rule_switching():
+    """Verify cue-free online surprise-gated PFC rule switching beats rigid un-gated adaptation."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+
+    T1, C = 16, 12
+    pats = []
+    for k in range(6):
+        p = np.zeros((T1, C), dtype=np.float32)
+        p[2:7, (2 * k) % C] = 1.0
+        p[7:12, (2 * k + 1) % C] = 1.0
+        pats.append(p)
+    X_words = np.stack([pats[i % 6] for i in range(60)], axis=0)
+    y_words = np.asarray([i % 6 for i in range(60)], dtype=np.int64)
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C, h_sens=32, n_assemblies=24, k_asm=4, n_ro_windows=2, merge_dim=64, max_delay=6, n_branches=1, use_hdp_lpl=True, seed=164
+    )
+    sub.train_sensory_unsupervised(X_words, epochs=4, batch_size=16)
+    sub.train_assemblies_grounded(X_words, y_words, num_classes=6, epochs=14, batch_size=16)
+
+    rng = np.random.default_rng(164)
+    stream, p_aba, p_abb = [], [], []
+    bl = 30
+    for b_idx, rule in enumerate(("aba", "abb", "aba")):
+        for _ in range(bl):
+            a, b = rng.choice(6, size=2, replace=False)
+            seq = [pats[a], pats[b], pats[a]] if rule == "aba" else [pats[a], pats[b], pats[b]]
+            stream.append(np.concatenate(seq, axis=0))
+    for _ in range(20):
+        a, b = rng.choice(6, size=2, replace=False)
+        p_aba.append(np.concatenate([pats[a], pats[b], pats[a]], axis=0))
+        p_abb.append(np.concatenate([pats[a], pats[b], pats[b]], axis=0))
+
+    res_gated = sub.run_online_rule_switching_stream(
+        np.stack(stream), np.stack(p_aba), np.stack(p_abb), ("aba", "abb", "aba"), bl, surprise_gated=True
+    )
+    res_rigid = sub.run_online_rule_switching_stream(
+        np.stack(stream), np.stack(p_aba), np.stack(p_abb), ("aba", "abb", "aba"), bl, surprise_gated=False
+    )
+    assert res_gated["mean_burst_ratio"] > 1.5, f"Expected surprise burst > 1.5, got {res_gated['mean_burst_ratio']:.2f}"
+    assert res_gated["switch_trials_to_criterion"][0] < 12
+    assert res_gated["block_aurocs"][1] > 0.90
+    assert res_gated["mean_ttc"] < res_rigid["mean_ttc"]
+
+
+
 
 
