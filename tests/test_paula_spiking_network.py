@@ -1164,4 +1164,238 @@ def test_symbolic_assembly_paula_substrate_4way_lesions():
     assert sens_nowm >= 0.70, f"Expected sensory deviant MMN >= 0.70 under no_wm, got {sens_nowm:.2f}"
 
 
+def test_retro_rms_norm_and_ro_scale_norm():
+    """Verify retro_rms_norm + ro_scale_norm eliminate width dilution on wide hidden layers."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(151)
+    xb = torch.from_numpy((rng.random((16, 32, 20)) < 0.12).astype(np.float32))
+    yb = torch.from_numpy((np.arange(16) % 4).astype(np.int64))
+
+    cfg384 = PAULASpikingConfig(
+        lambda_param=8.0,
+        r_base=0.35,
+        b_base=0.80,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        local_rms_norm=True,
+        n_ro_windows=4,
+        retro_rms_norm=True,
+        retro_target_rms=0.08,
+        ro_scale_norm=True,
+        eta_post=0.015,
+        eta_ro=0.025,
+    )
+    cfg640 = PAULASpikingConfig(**vars(cfg384))
+    n384 = PAULASpikingNetwork(20, [384], 4, cfg=cfg384, learn_hidden=True, hid_init_scale=4.0, seed=151)
+    n640 = PAULASpikingNetwork(20, [640], 4, cfg=cfg640, learn_hidden=True, hid_init_scale=4.0, seed=151)
+
+    st384 = n384.train_step_online(xb, yb)
+    st640 = n640.train_step_online(xb, yb)
+    assert 0.03 <= st640["hidden_m"] <= 0.15, f"Expected normalized hidden_m in [0.03, 0.15], got {st640['hidden_m']:.4f}"
+    assert abs(st640["hidden_m"] - st384["hidden_m"]) < 0.02
+    assert torch.isfinite(n640.hidden_layers[0].u_i_info).all()
+    assert torch.isfinite(n640.readout_layer.u_i_info).all()
+
+
+def test_resonant_subthreshold_sfa_paula():
+    """Verify sfa_resonant=True runs with Rust sparse drive + symplectic recovery & trains cleanly."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(152)
+    T, C = 32, 14
+    X_list, y_list = [], []
+    for i in range(40):
+        cls = i % 2
+        x = (rng.random((T, C)) < 0.04).astype(np.float32) * 0.2
+        # Rhythmic bursts at period 4 (cls 0) vs period 8 (cls 1)
+        period = 4 if cls == 0 else 8
+        for t in range(2, T - 2, period):
+            x[t : t + 2, cls * 4 : cls * 4 + 4] = 1.0
+        X_list.append(x)
+        y_list.append(cls)
+    X_np = np.stack(X_list, axis=0)
+    y_np = np.asarray(y_list, dtype=np.int64)
+
+    cfg_base = PAULASpikingConfig(
+        lambda_param=8.0,
+        r_base=0.30,
+        b_base=0.75,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        ei_shunting=True,
+        sfa_enabled=True,
+        sfa_inc=0.25,
+        sfa_resonant=False,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        local_rms_norm=True,
+        n_ro_windows=4,
+        eta_post=0.02,
+        eta_ro=0.04,
+        use_rust_kernel=True,
+    )
+    cfg_res = PAULASpikingConfig(**vars(cfg_base))
+    cfg_res.sfa_resonant = True
+    cfg_res.sfa_res_a = 0.35
+
+    net_base = PAULASpikingNetwork(C, [32], 2, cfg=cfg_base, learn_hidden=True, hid_init_scale=3.8, seed=152)
+    net_res = PAULASpikingNetwork(C, [32], 2, cfg=cfg_res, learn_hidden=True, hid_init_scale=3.8, seed=152)
+    o_base = net_base.hidden_layers[0].forward_sequence(torch.from_numpy(X_np[:8]))["O_seq"]
+    o_res = net_res.hidden_layers[0].forward_sequence(torch.from_numpy(X_np[:8]))["O_seq"]
+    assert torch.isfinite(o_res).all()
+    assert float(o_res.sum(dim=1).mean().item()) > 0.2
+    assert float((o_base - o_res).abs().mean().item()) > 1e-4
+
+    xt, yt = torch.from_numpy(X_np), torch.from_numpy(y_np)
+    for _ in range(25):
+        net_res.train_step_online(xt, yt)
+    acc = float((net_res.predict_scores(X_np).argmax(axis=1) == y_np).mean() * 100.0)
+    assert acc >= 85.0, f"Expected resonant PAULA >= 85%, got {acc:.2f}%"
+
+
+def test_zero_data_sleep_replay_consolidation():
+    """Verify sleep_replay_consolidation runs with 0 raw data & keeps unseen columns bit-exact."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(153)
+    T, C = 20, 12
+    X_list, y_list = [], []
+    for cls in range(4):
+        for _ in range(16):
+            x = (rng.random((T, C)) < 0.08).astype(np.float32) * 0.4
+            x[4:8, cls * 2 : cls * 2 + 2] = 1.0
+            X_list.append(x)
+            y_list.append(cls)
+    X_np = np.stack(X_list, axis=0)
+    y_np = np.asarray(y_list, dtype=np.int64)
+
+    cfg = PAULASpikingConfig(
+        lambda_param=6.0,
+        r_base=0.25,
+        b_base=0.70,
+        c=3,
+        max_delay=6,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_nonlin="bipolar_nmda",
+        metaplastic_consolidation=True,
+        alpha_consol=2.5,
+        beta_consol=20.0,
+        cil_mode=True,
+        ro_norm_homeostasis=True,
+        cil_drift_free=True,
+        beta_col_shield=25.0,
+        neuron_consolidation=True,
+        alpha_neuron_consol=0.25,
+        beta_neuron_consol=20.0,
+        eta_post=0.008,
+        eta_ro=0.05,
+        wd_ro=0.02,
+    )
+    net = PAULASpikingNetwork(C, [32], 6, cfg=cfg, learn_hidden=True, hid_init_scale=3.5, seed=153)
+    net.pretrain_predictive_unsupervised(X_np[:32], epochs=3, batch_size=16, seed=153)
+
+    # Train only on classes 0..3; classes 4..5 remain completely unseen
+    xt, yt = torch.from_numpy(X_np), torch.from_numpy(y_np)
+    for _ in range(18):
+        net.train_step_online(xt, yt)
+
+    w_unseen_before = net.readout_layer.u_i_info[:, 4:].clone()
+    st_ro = net.sleep_replay_consolidation(mode="readout_src", n_steps=20, batch_size=16, seed=153)
+    assert st_ro["replayed_classes"] == 4.0
+    assert float((net.readout_layer.u_i_info[:, 4:] - w_unseen_before).abs().max().item()) == 0.0
+
+    w_unseen_before2 = net.readout_layer.u_i_info[:, 4:].clone()
+    st_gen = net.sleep_replay_consolidation(mode="generative_src", n_steps=15, batch_size=16, T_dream=T, seed=154)
+    assert st_gen["replayed_classes"] == 4.0
+    assert float((net.readout_layer.u_i_info[:, 4:] - w_unseen_before2).abs().max().item()) == 0.0
+    assert torch.isfinite(net.hidden_layers[0].u_i_info).all()
+    assert torch.isfinite(net.readout_layer.u_i_info).all()
+
+
+def test_symbolic_relational_zero_shot_and_lesions():
+    """Verify SymbolicAssemblyPAULASubstrate HDP-LPL & L_rel zero-shot ABA/ABB transfer + slot-0 lesion."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+
+    T1, C = 16, 12
+    pats = []
+    for k in range(6):
+        p = np.zeros((T1, C), dtype=np.float32)
+        p[2:7, (2 * k) % C] = 1.0
+        p[7:12, (2 * k + 1) % C] = 1.0
+        pats.append(p)
+    X_words = np.stack([pats[i % 6] for i in range(60)], axis=0)
+    y_words = np.asarray([i % 6 for i in range(60)], dtype=np.int64)
+
+    # Train relational rule ABA ONLY on classes {0..3}
+    rng = np.random.default_rng(155)
+    tr_aba, tr_abb = [], []
+    for i in range(48):
+        a = i % 4
+        b = (a + 1 + int(rng.integers(0, 3))) % 4
+        tr_aba.append(np.concatenate([pats[a], pats[b], pats[a]], axis=0))
+        tr_abb.append(np.concatenate([pats[a], pats[b], pats[b]], axis=0))
+
+    # Zero-shot test ONLY on unseen held-out classes {4, 5}!
+    te_aba, te_abb, te_abc = [], [], []
+    for i in range(32):
+        a = 4 if (i % 2 == 0) else 5
+        b = 5 if a == 4 else 4
+        c = 0 if a == 4 else 1  # distinct third symbol so ABC has no repetition
+        te_aba.append(np.concatenate([pats[a], pats[b], pats[a]], axis=0))
+        te_abb.append(np.concatenate([pats[a], pats[b], pats[b]], axis=0))
+        te_abc.append(np.concatenate([pats[a], pats[b], pats[c]], axis=0))
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C,
+        h_sens=32,
+        n_assemblies=24,
+        k_asm=4,
+        n_ro_windows=2,
+        merge_dim=64,
+        max_delay=6,
+        n_branches=1,
+        use_hdp_lpl=True,
+        seed=155,
+    )
+    sub.train_sensory_unsupervised(X_words, epochs=4, batch_size=16)
+    sub.train_assemblies_grounded(X_words, y_words, num_classes=6, epochs=14, batch_size=16)
+    sub.train_relational_rule_unsupervised(np.stack(tr_aba), n_words=3, rule_name="aba")
+    sub.train_relational_rule_unsupervised(np.stack(tr_abb), n_words=3, rule_name="abb")
+
+    r_zs = sub.evaluate_relational_rule_mmn(np.stack(te_aba), np.stack(te_abc), n_words=3, rule_name="aba")
+    assert r_zs["auroc"] > 0.90, f"Expected zero-shot ABA vs ABC > 0.90, got {r_zs['auroc']:.3f}"
+
+    r_norel = sub.evaluate_relational_rule_mmn(
+        np.stack(te_aba), np.stack(te_abc), n_words=3, lesion_mode="no_rel", rule_name="aba"
+    )
+    r_nowm = sub.evaluate_relational_rule_mmn(
+        np.stack(te_aba), np.stack(te_abc), n_words=3, lesion_mode="no_wm", rule_name="aba"
+    )
+    assert r_norel["auroc"] == 0.50 and r_nowm["auroc"] == 0.50
+
+    aba_noctx = sub.evaluate_relational_rule_mmn(
+        np.stack(te_aba), np.stack(te_abc), n_words=3, lesion_mode="no_wm_ctx", rule_name="aba"
+    )["auroc"]
+    abb_noctx = sub.evaluate_relational_rule_mmn(
+        np.stack(te_abb), np.stack(te_abc), n_words=3, lesion_mode="no_wm_ctx", rule_name="abb"
+    )["auroc"]
+    assert aba_noctx < 0.60, f"Expected no_wm_ctx to collapse ABA vs ABC, got {aba_noctx:.3f}"
+    assert abb_noctx > 0.90, f"Expected no_wm_ctx to preserve ABB vs ABC, got {abb_noctx:.3f}"
+
+
+
 
