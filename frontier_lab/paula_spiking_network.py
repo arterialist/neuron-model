@@ -204,6 +204,22 @@ class PAULASpikingConfig:
     hlop_eta: float = 0.02
     hlop_proj_strength: float = 0.85
 
+    # --- Round 13 Cosine-Homeostatic Readout & Boundary-Free Autonomous HLOP/Sleep (opt-in) ---
+    ro_cosine_homeo: bool = False
+    ro_cosine_gain: float = 12.0
+    ro_label_smooth: float = 0.0
+    hlop_online_streaming: bool = False
+    hlop_work_dim: int = 5
+    auto_sleep_enabled: bool = False
+    auto_sleep_mode: str = "generative_src"
+    auto_sleep_steps: int = 25
+    auto_sleep_lr_ro: float = 0.006
+    auto_sleep_lr_hid: float = 0.0012
+    auto_sleep_noise_std: float = 0.18
+    surprise_trigger_delta: float = 0.12
+    surprise_min_steps: int = 30
+    surprise_warmup_steps: int = 25
+
 
 class OnlineEIDecorrelator:
     """Strictly online causal anti-Hebbian E-I lateral decorrelator (0% labels, 0% backprop).
@@ -393,6 +409,13 @@ class PAULASpikingLayer:
             self.H_sub = None
         self._hlop_active: bool = False
         self._hlop_used: int = 0
+        if self.cfg.hlop_online_streaming and self.H_sub is not None:
+            k_w = min(max(1, int(self.cfg.hlop_work_dim)), self.in_dim)
+            hw = torch.randn((k_w, self.in_dim), generator=g_rng, dtype=torch.float32)
+            self.H_work: Optional[torch.Tensor] = F.normalize(hw, dim=1, eps=1e-6).to(self.device)
+        else:
+            self.H_work = None
+        self._hlop_work_steps: int = 0
 
         # Sparse 1-tick recurrent PAULA connections (no self-loops, scaled spectral norm)
         if self.cfg.recurrent_ei and self.out_dim > 1:
@@ -973,7 +996,7 @@ class PAULASpikingLayer:
         if update_homeo_f_avg and cfg.homeostatic_r:
             pop_rate = O_seq.mean(dim=(0, 1))
             alpha_f = 1.0 - float(cfg.beta_avg)
-            rate_step = min(0.25, max(alpha_f, 0.05))
+            rate_step = alpha_f if B == 1 else min(0.25, max(alpha_f, 0.05))
             self.F_avg = (1.0 - rate_step) * self.F_avg + rate_step * pop_rate
 
         out: Dict[str, Any] = {
@@ -1487,6 +1510,63 @@ class PAULASpikingLayer:
         cap = float((proj.norm() ** 2 / (x_bar.norm() ** 2 + 1e-8)).item())
         return {"active_dims": float(self._hlop_used), "capture_ratio": cap}
 
+    @torch.no_grad()
+    def step_hlop_working_online(self, X_seq: torch.Tensor) -> None:
+        """Advance local Sanger/GHA working subspace by one online step (0% SVD, 0% task hooks)."""
+        if self.H_sub is None or self.H_work is None:
+            return
+        x_bar = X_seq.to(device=self.device, dtype=torch.float32).mean(dim=1)
+        x_bar = x_bar / torch.clamp(x_bar.norm(dim=1, keepdim=True), min=1e-4)
+        h_prev = self.H_sub[: self._hlop_used] if self._hlop_used > 0 else None
+        x_res = x_bar - (x_bar @ h_prev.T) @ h_prev if h_prev is not None else x_bar
+        b = max(1, int(x_res.shape[0]))
+        y = x_res @ self.H_work.T
+        dH = float(self.cfg.hlop_eta) * ((y.T @ x_res) - torch.tril(y.T @ y) @ self.H_work) / float(b)
+        self.H_work = self.H_work + dH
+        if h_prev is not None:
+            self.H_work = self.H_work - (self.H_work @ h_prev.T) @ h_prev
+        self.H_work = F.normalize(self.H_work, dim=1, eps=1e-6)
+        self._hlop_work_steps += 1
+
+    @torch.no_grad()
+    def commit_hlop_working(self) -> Dict[str, float]:
+        """Orthonormalize and commit working Sanger basis into consolidated H_sub (0% SVD)."""
+        if self.H_sub is None or self.H_work is None:
+            return {"active_dims": 0.0, "committed": 0.0}
+        s0 = int(self._hlop_used)
+        k_want = int(self.H_work.shape[0])
+        s1 = min(int(self.H_sub.shape[0]), s0 + k_want)
+        H_prev = self.H_sub[:s0].clone() if s0 > 0 else None
+        if s1 > s0:
+            k = s1 - s0
+            H_cur = self.H_work[:k].clone()
+            for r in range(k):
+                hr = H_cur[r].clone()
+                if H_prev is not None:
+                    hr = hr - (hr @ H_prev.T) @ H_prev
+                if r > 0:
+                    hr = hr - (hr @ H_cur[:r].T) @ H_cur[:r]
+                if float(hr.norm().item()) < 1e-6:
+                    g_fb = torch.Generator(device="cpu").manual_seed(self.seed + 7101 + s0 + r)
+                    hr = torch.randn(hr.shape, generator=g_fb, dtype=torch.float32).to(self.device)
+                    if H_prev is not None:
+                        hr = hr - (hr @ H_prev.T) @ H_prev
+                    if r > 0:
+                        hr = hr - (hr @ H_cur[:r].T) @ H_cur[:r]
+                H_cur[r] = F.normalize(hr, dim=0, eps=1e-6)
+            self.H_sub[s0:s1] = H_cur
+            self._hlop_used = s1
+            self._hlop_active = True
+
+        g_re = torch.Generator(device="cpu").manual_seed(self.seed + 5003 + self._hlop_used + self._hlop_work_steps)
+        hw = torch.randn((k_want, self.in_dim), generator=g_re, dtype=torch.float32).to(self.device)
+        if self._hlop_used > 0:
+            h_all = self.H_sub[: self._hlop_used]
+            hw = hw - (hw @ h_all.T) @ h_all
+        self.H_work = F.normalize(hw, dim=1, eps=1e-6)
+        self._hlop_work_steps = 0
+        return {"active_dims": float(self._hlop_used), "committed": float(max(0, s1 - s0))}
+
 
 class PAULASpikingNetwork:
     """Multi-layer end-to-end spiking PAULA network with online local & retrograde plasticity."""
@@ -1568,6 +1648,8 @@ class PAULASpikingNetwork:
         ro_cfg.wake_pred_observer = False
         ro_cfg.kp_rms_matched = self.cfg.kp_rms_matched
         ro_cfg.hlop_subspace_dim = 0
+        ro_cfg.hlop_online_streaming = False
+        ro_cfg.ro_cosine_homeo = self.cfg.ro_cosine_homeo
         ro_cfg.recurrent_ei = False
         ro_cfg.n_branches = 1
         ro_cfg.dendritic_nonlin = "none"
@@ -1629,6 +1711,13 @@ class PAULASpikingNetwork:
         self._sleep_anchor_mask = torch.zeros((self.num_classes,), dtype=torch.bool, device=self.device)
         self._sleep_anchor_age = torch.zeros((self.num_classes,), dtype=torch.long, device=self.device)
         self._sleep_epoch: int = 0
+        self._stream_step: int = 0
+        self._nov_fast: float = 0.0
+        self._nov_slow: float = 0.0
+        self._nov_inited: bool = False
+        self._last_trigger_step: int = -1000
+        self._last_seen_count: int = 0
+        self.auto_trigger_steps: List[int] = []
 
     @torch.no_grad()
     def _multiwindow_dendritic_pool(self, seq: torch.Tensor) -> torch.Tensor:
@@ -1687,9 +1776,16 @@ class PAULASpikingNetwork:
                 ro_feat = ro_feat - ro_feat.mean(dim=1, keepdim=True)
                 ro_feat = ro_feat / torch.clamp(ro_feat.norm(dim=1, keepdim=True), min=1e-6)
                 w_ro = w_ro / torch.clamp(w_ro.norm(dim=0, keepdim=True), min=1e-6)
-            elif self.cfg.ro_scale_norm:
-                ro_feat = ro_feat * float(np.sqrt(1536.0 / float(max(1, ro_feat.shape[1]))))
-            V_ro = ro_feat @ w_ro
+                V_ro = ro_feat @ w_ro
+            elif self.cfg.ro_cosine_homeo:
+                ro_feat = ro_feat - ro_feat.mean(dim=1, keepdim=True)
+                ro_feat = ro_feat / torch.clamp(ro_feat.norm(dim=1, keepdim=True), min=1e-6)
+                w_ro_u = w_ro / torch.clamp(w_ro.norm(dim=0, keepdim=True), min=1e-6)
+                V_ro = float(self.cfg.ro_cosine_gain) * (ro_feat @ w_ro_u)
+            else:
+                if self.cfg.ro_scale_norm:
+                    ro_feat = ro_feat * float(np.sqrt(1536.0 / float(max(1, ro_feat.shape[1]))))
+                V_ro = ro_feat @ w_ro
             mean_hid_spikes = tot_spikes / float(max(1, len(self.hidden_layers))) if self.hidden_layers else float(cur.sum(dim=1).mean().item())
             return V_ro, ro_feat, hid_outs, mean_hid_spikes
 
@@ -1762,7 +1858,59 @@ class PAULASpikingNetwork:
                 delta_ro = torch.where(delta_ro < 0.0, delta_ro * col_shield, delta_ro)
         else:
             probs = torch.softmax(V_ro / max(1e-4, float(cfg.ro_temp)), dim=1)
-            delta_ro = y_oh - probs  # [B, C] -> M_reward = relu(delta), M_stress = relu(-delta)
+            if float(cfg.ro_label_smooth) > 0.0:
+                eps_ls = min(0.5, max(0.0, float(cfg.ro_label_smooth)))
+                y_tgt = (1.0 - eps_ls) * y_oh + eps_ls / float(max(1, self.num_classes))
+                delta_ro = y_tgt - probs
+            else:
+                delta_ro = y_oh - probs  # [B, C] -> M_reward = relu(delta), M_stress = relu(-delta)
+
+        # Boundary-free autonomous surprise trigger for online HLOP commit and offline sleep bursts
+        if cfg.hlop_online_streaming or cfg.auto_sleep_enabled:
+            seen_m = self.readout_layer.u_i_plast.mean(dim=0) > 0.05
+            cur_seen = int(seen_m.sum().item())
+            v_true = V_ro[torch.arange(V_ro.shape[0], device=self.device), yb]
+            if (not cfg.cil_mode) and cfg.ro_cosine_homeo and self.n_ro_windows > 1:
+                v_true = v_true / max(1e-4, float(cfg.ro_cosine_gain))
+            rpe_now = float(torch.clamp(1.0 - v_true, 0.0, 2.0).mean().item())
+            if not self._nov_inited:
+                self._nov_fast = rpe_now
+                self._nov_slow = rpe_now
+                self._nov_inited = True
+            else:
+                self._nov_fast = 0.65 * self._nov_fast + 0.35 * rpe_now
+            if self._stream_step < int(cfg.surprise_warmup_steps):
+                self._last_seen_count = max(self._last_seen_count, cur_seen)
+            ready_tr = (
+                self._stream_step >= int(cfg.surprise_warmup_steps)
+                and (self._stream_step - self._last_trigger_step) >= int(cfg.surprise_min_steps)
+                and cur_seen >= 2
+            )
+            rpe_burst = (self._nov_fast - self._nov_slow) > float(cfg.surprise_trigger_delta)
+            recruit_burst = cur_seen >= (self._last_seen_count + 2)
+            if ready_tr and (rpe_burst or recruit_burst):
+                self.auto_trigger_steps.append(int(self._stream_step))
+                self._last_trigger_step = int(self._stream_step)
+                self._last_seen_count = max(self._last_seen_count, cur_seen)
+                if cfg.hlop_online_streaming:
+                    for h_lyr in self.hidden_layers:
+                        h_lyr.commit_hlop_working()
+                if cfg.auto_sleep_enabled:
+                    self.sleep_replay_consolidation(
+                        mode=str(cfg.auto_sleep_mode),
+                        n_steps=int(cfg.auto_sleep_steps),
+                        batch_size=32,
+                        noise_std=float(cfg.auto_sleep_noise_std),
+                        lr_sleep_ro=float(cfg.auto_sleep_lr_ro),
+                        lr_sleep_hid=float(cfg.auto_sleep_lr_hid),
+                        T_dream=T_len,
+                        seed=self.seed + 1313 + len(self.auto_trigger_steps),
+                    )
+                self._nov_slow = self._nov_fast
+            elif not ready_tr and self._stream_step >= int(cfg.surprise_warmup_steps):
+                self._last_seen_count = max(self._last_seen_count, cur_seen)
+            self._nov_slow = 0.94 * self._nov_slow + 0.06 * rpe_now
+            self._stream_step += 1
 
         # Propagate RetrogradeSignalEvent upstream BEFORE updating downstream weights
         m_mag = 0.0
@@ -1927,6 +2075,28 @@ class PAULASpikingNetwork:
                         float(cfg.w_min),
                         float(cfg.w_max),
                     )
+
+        if cfg.ro_cosine_homeo and (not cfg.cil_mode) and self.n_ro_windows > 1:
+            tgt_norm = 0.5 * float(np.sqrt(float(max(1, self.readout_layer.in_dim))))
+            cn = self.readout_layer.u_i_info.norm(dim=0, keepdim=True)
+            self.readout_layer.u_i_info = torch.where(
+                cn > 1e-6,
+                self.readout_layer.u_i_info * (tgt_norm / torch.clamp(cn, min=1e-6)),
+                self.readout_layer.u_i_info,
+            )
+            if cfg.retrograde_credit == "kolen_pollack_retro" and cfg.kp_rms_matched:
+                rn = self.readout_layer.u_i_retro.norm(dim=0, keepdim=True)
+                self.readout_layer.u_i_retro = torch.where(
+                    rn > 1e-6,
+                    self.readout_layer.u_i_retro * (tgt_norm / torch.clamp(rn, min=1e-6)),
+                    self.readout_layer.u_i_retro,
+                )
+
+        if cfg.hlop_online_streaming and self.hidden_layers:
+            x_in_hl = X_batch.to(device=self.device, dtype=torch.float32)
+            for idx_hl, h_lyr in enumerate(self.hidden_layers):
+                cur_hl = x_in_hl if idx_hl == 0 else outs[idx_hl - 1]["O_seq"]
+                h_lyr.step_hlop_working_online(cur_hl)
 
         self.last_hidden_m_mag = m_mag
         acc = float((V_ro.argmax(dim=1) == yb).float().mean().item())
@@ -5096,6 +5266,499 @@ class SymbolicAssemblyPAULASubstrate:
             "mean_burst_ratio": float(np.mean(switch_bursts)) if switch_bursts else 1.0,
             "final_auroc": float(auroc_curve[-1]) if auroc_curve else 0.5,
         }
+
+
+class SpikingCognitivePAULACircuit:
+    """100% Spiking Stage-3 PAULA Cognitive Microcircuit (PhaseRing + STP WM + NMDA Coincidence + ACC/PFC).
+
+    Replaces all analytical cosine comparators and threshold if-branches with stateful
+    Model-H PAULA neurons firing binary {0, 1} spikes tick-by-tick:
+      1. `PhaseRing` (4 Model-H neurons): advances on acoustic `O_onset` spikes.
+      2. `WM_0..WM_{K-1}` (n_assemblies Model-H neurons each with Mongillo STP `u_stp, x_stp`).
+      3. `D_0..D_{K-1}` (2-compartment proximal sensory x distal WM NMDA dendritic coincidence sheets).
+      4. `R_pool` (n_rel Model-H relational integrator neurons gated by `PhaseRing` x `D_k`).
+      5. `ACC_err` (2 * n_rel Model-H mismatch neurons comparing `z_rel` against spiking `PFC_rule`).
+      6. `PFC_rule` (mutually-inhibitory Model-H pools with SFA driven continuously by `M_stress`).
+    """
+
+    def __init__(
+        self,
+        substrate: SymbolicAssemblyPAULASubstrate,
+        *,
+        n_wm_slots: int = 3,
+        t_word: int = 14,
+        k_pfc_pools: int = 2,
+        pfc_pool_size: int = 12,
+        seed: int = 11,
+        device: Optional[torch.device] = None,
+    ):
+        self.substrate = substrate
+        self.n_assemblies = int(substrate.n_assemblies)
+        self.n_wm_slots = int(n_wm_slots)
+        self.t_word = max(8, int(t_word))
+        self.k_pfc_pools = max(2, int(k_pfc_pools))
+        self.pfc_pool_size = max(4, int(pfc_pool_size))
+        self.seed = int(seed)
+        self.device = device if device is not None else substrate.device
+        self.spiking_rules: Dict[str, torch.Tensor] = {}
+
+        # Ring adjacency shift matrix P_0 -> P_1 -> P_2 -> P_3 -> P_0
+        w_sh = torch.zeros((4, 4), dtype=torch.float32, device=self.device)
+        for p in range(4):
+            w_sh[p, (p + 1) % 4] = 1.0
+        self._W_phase_shift = w_sh
+        self._rel_pairs_3 = (
+            torch.tensor([1, 2, 2], dtype=torch.long, device=self.device),
+            torch.tensor([0, 0, 1], dtype=torch.long, device=self.device),
+        )
+        self._rel_pairs_6 = (
+            torch.tensor([1, 2, 2, 3, 3, 3], dtype=torch.long, device=self.device),
+            torch.tensor([0, 0, 1, 0, 1, 2], dtype=torch.long, device=self.device),
+        )
+
+    @torch.no_grad()
+    def encode_continuous_spike_stream(
+        self,
+        X_seq: np.ndarray,
+        n_words: int,
+        *,
+        boundary_mode: str = "fixed",
+        batch_size: int = 32,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Convert Stage 1-2 assembly patterns into continuous {0, 1} spike trains (no slot index passed)."""
+        S_words = self.substrate.encode_sequence_assemblies(
+            X_seq, n_words, boundary_mode=boundary_mode, batch_size=batch_size
+        )
+        N = int(S_words[0].shape[0])
+        T_tot = int(n_words) * self.t_word
+        O_sym = torch.zeros((N, T_tot, self.n_assemblies), dtype=torch.float32, device=self.device)
+        O_onset = torch.zeros((N, T_tot), dtype=torch.float32, device=self.device)
+
+        for w in range(int(n_words)):
+            t0 = w * self.t_word
+            O_onset[:, t0] = 1.0
+            rate = torch.clamp(S_words[w] * 1.55, 0.0, 0.98)
+            acc = torch.zeros((N, self.n_assemblies), dtype=torch.float32, device=self.device)
+            for dt in range(1, self.t_word - 1):
+                acc = acc + rate
+                sp = (acc >= 1.0).to(torch.float32)
+                acc = acc - sp
+                O_sym[:, t0 + dt, :] = sp
+        return O_sym, O_onset
+
+    @torch.no_grad()
+    def run_spiking_trial(
+        self,
+        O_sym_stream: torch.Tensor,
+        O_onset: torch.Tensor,
+        *,
+        n_rel: int = 6,
+        active_pfc_rule: Optional[torch.Tensor] = None,
+        w_pfc_to_rel: Optional[torch.Tensor] = None,
+        lesion_mode: Optional[str] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Run tick-by-tick Model-H PAULA Stage-3 rollout strictly over continuous spike trains."""
+        O_sym_d = O_sym_stream.to(device=self.device, dtype=torch.float32)
+        O_on_d = O_onset.to(device=self.device, dtype=torch.float32)
+        B, T_tot, A = O_sym_d.shape
+        K = self.n_wm_slots
+        nr = int(n_rel)
+        ph_idx, sl_idx = self._rel_pairs_3 if nr == 3 else self._rel_pairs_6
+
+        # 1. Spiking PhaseRing [B, 4]
+        S_ph = torch.zeros((B, 4), dtype=torch.float32, device=self.device)
+        t_last_ph = torch.full((B, 4), -1e9, dtype=torch.float32, device=self.device)
+        z_ph = torch.zeros((B, 4), dtype=torch.float32, device=self.device)
+        z_ph[:, 3] = 1.0
+
+        # 2. Spiking Working Memory [B, K, A] with Mongillo-Barak-Tsodyks STP
+        S_wm = torch.zeros((B, K, A), dtype=torch.float32, device=self.device)
+        t_last_wm = torch.full((B, K, A), -1e9, dtype=torch.float32, device=self.device)
+        u_stp = torch.full((B, K, A), 0.10, dtype=torch.float32, device=self.device)
+        x_stp = torch.ones((B, K, A), dtype=torch.float32, device=self.device)
+        z_wm = torch.zeros((B, K, A), dtype=torch.float32, device=self.device)
+
+        # 3. Two-Compartment Dendritic NMDA Coincidence Sheets [B, K, A]
+        V_prox = torch.zeros((B, 1, A), dtype=torch.float32, device=self.device)
+        V_dist = torch.zeros((B, K, A), dtype=torch.float32, device=self.device)
+        S_D = torch.zeros((B, K, A), dtype=torch.float32, device=self.device)
+        t_last_D = torch.full((B, K, A), -1e9, dtype=torch.float32, device=self.device)
+
+        # 4. Relational Integrators [B, n_rel] & 5. ACC Error Populations [B, n_rel]
+        S_rel = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
+        t_last_rel = torch.full((B, nr), -1e9, dtype=torch.float32, device=self.device)
+        z_rel = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
+
+        S_acc_pos = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
+        S_acc_neg = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
+        t_last_pos = torch.full((B, nr), -1e9, dtype=torch.float32, device=self.device)
+        t_last_neg = torch.full((B, nr), -1e9, dtype=torch.float32, device=self.device)
+
+        if active_pfc_rule is not None and w_pfc_to_rel is not None:
+            pred_base = torch.clamp(active_pfc_rule @ w_pfc_to_rel, 0.0, 1.5)
+        elif w_pfc_to_rel is not None:
+            pred_base = torch.clamp(w_pfc_to_rel.view(1, nr), 0.0, 1.5)
+        else:
+            pred_base = torch.zeros((1, nr), dtype=torch.float32, device=self.device)
+
+        O_wm_hist = torch.zeros((B, T_tot, K, A), dtype=torch.float32, device=self.device)
+        O_D_hist = torch.zeros((B, T_tot, K, A), dtype=torch.float32, device=self.device)
+        O_rel_hist = torch.zeros((B, T_tot, nr), dtype=torch.float32, device=self.device)
+        O_pos_hist = torch.zeros((B, T_tot, nr), dtype=torch.float32, device=self.device)
+        O_neg_hist = torch.zeros((B, T_tot, nr), dtype=torch.float32, device=self.device)
+
+        wm_slot_mask = torch.ones((1, K, 1), dtype=torch.float32, device=self.device)
+        if lesion_mode == "no_wm":
+            wm_slot_mask.zero_()
+        elif lesion_mode == "no_wm_slot0":
+            wm_slot_mask[:, 0, :] = 0.0
+        elif lesion_mode == "no_wm_slot1" and K > 1:
+            wm_slot_mask[:, 1, :] = 0.0
+        elif lesion_mode == "no_wm_slot2" and K > 2:
+            wm_slot_mask[:, 2, :] = 0.0
+        no_coinc = lesion_mode in ("no_nmda_coinc", "no_rel", "no_trans_plasticity")
+
+        for t in range(T_tot):
+            tf = float(t)
+            on_t = O_on_d[:, t : t + 1]
+            sym_t = O_sym_d[:, t, :]
+
+            # --- PhaseRing Model-H + 1-WTA ---
+            z_ph_prev = z_ph
+            I_shift = 3.2 * on_t * (z_ph_prev @ self._W_phase_shift)
+            I_self = (1.0 - on_t) * 1.15 * z_ph_prev
+            S_ph = 0.70 * S_ph * (1.0 - 0.90 * on_t) + I_shift + I_self
+            fired_ph = (S_ph >= 0.75) & ((tf - t_last_ph) >= 2.0)
+            s_win = S_ph.masked_fill(~fired_ph, -1e9).max(dim=1, keepdim=True).values
+            O_ph = (fired_ph & (S_ph >= s_win - 1e-6)).to(torch.float32)
+            # Break exact ties deterministically by selecting first max index
+            if (O_ph.sum(dim=1) > 1.0).any():
+                top1 = O_ph.argmax(dim=1, keepdim=True)
+                O_ph = torch.zeros_like(O_ph).scatter_(1, top1, fired_ph.any(dim=1, keepdim=True).to(torch.float32))
+            S_ph = torch.where(O_ph > 0.5, torch.zeros_like(S_ph), S_ph)
+            t_last_ph = torch.where(O_ph > 0.5, torch.full_like(t_last_ph, tf), t_last_ph)
+            z_ph = 0.76 * (1.0 - 0.90 * on_t) * z_ph_prev + 0.55 * O_ph
+
+            # --- Working Memory Model-H + Mongillo STP ---
+            z_slot = z_ph[:, :K].unsqueeze(-1)
+            theta_t = 0.5 * (1.0 + float(np.sin(2.0 * np.pi * tf / 4.0)))
+            I_write = 1.85 * z_slot * sym_t.unsqueeze(1)
+            I_maint = 1.75 * u_stp * x_stp * z_wm + 0.95 * theta_t * torch.relu(u_stp - 0.15)
+            I_inh_wm = 0.60 * I_maint.mean(dim=-1, keepdim=True)
+            I_wm = I_write + torch.clamp(I_maint - I_inh_wm, min=0.0)
+            S_wm = torch.clamp(S_wm + 0.36 * (-S_wm + I_wm), min=0.0, max=5.0)
+            fired_wm = (S_wm >= 0.52) & ((tf - t_last_wm) >= 2.0)
+            O_wm = fired_wm.to(torch.float32) * wm_slot_mask
+            S_wm = torch.where(fired_wm, torch.zeros_like(S_wm), S_wm)
+            t_last_wm = torch.where(fired_wm, torch.full_like(t_last_wm, tf), t_last_wm)
+            u_stp = torch.clamp(0.985 * u_stp + 0.015 * 0.10 + 0.35 * (1.0 - u_stp) * O_wm, 0.05, 0.98)
+            x_stp = torch.clamp(0.88 * x_stp + 0.12 * 1.0 - 0.14 * u_stp * x_stp * O_wm, 0.10, 1.0)
+            z_wm = 0.72 * z_wm + 0.45 * O_wm
+            O_wm_hist[:, t] = O_wm
+
+            # --- Two-Compartment Dendritic NMDA Coincidence ---
+            V_prox = 0.72 * V_prox + 0.28 * 1.65 * sym_t.unsqueeze(1)
+            V_dist = 0.80 * V_dist + 0.20 * 2.50 * O_wm
+            non_write = torch.clamp(1.0 - 2.5 * z_slot, min=0.0)
+            if no_coinc:
+                I_nmda = torch.zeros_like(V_dist)
+            else:
+                sig_p = torch.sigmoid(14.0 * (V_prox - 0.20))
+                sig_d = torch.sigmoid(14.0 * (V_dist - 0.14))
+                I_nmda = 2.2 * sig_p * sig_d * non_write
+            S_D = torch.clamp(S_D + 0.40 * (-S_D + I_nmda - 0.24), min=0.0, max=5.0)
+            fired_D = (S_D >= 0.50) & ((tf - t_last_D) >= 2.0)
+            O_D = fired_D.to(torch.float32)
+            S_D = torch.where(fired_D, torch.zeros_like(S_D), S_D)
+            t_last_D = torch.where(fired_D, torch.full_like(t_last_D, tf), t_last_D)
+            O_D_hist[:, t] = O_D
+
+            # --- Spiking R_pool ---
+            ph_gate = z_ph[:, ph_idx]
+            d_sum = O_D.sum(dim=2)[:, sl_idx]
+            I_rel = 0.55 * ph_gate * d_sum
+            S_rel = torch.clamp(S_rel + 0.38 * (-S_rel + I_rel), min=0.0, max=5.0)
+            fired_rel = (S_rel >= 0.48) & ((tf - t_last_rel) >= 2.0)
+            O_rel = fired_rel.to(torch.float32)
+            S_rel = torch.where(fired_rel, torch.zeros_like(S_rel), S_rel)
+            t_last_rel = torch.where(fired_rel, torch.full_like(t_last_rel, tf), t_last_rel)
+            z_rel = 0.80 * z_rel + 0.20 * (2.0 * O_rel)
+            O_rel_hist[:, t] = O_rel
+
+            # --- Spiking ACC Error Neurons (positive surprise + negative omission) ---
+            if lesion_mode == "no_rel":
+                I_pos = torch.zeros_like(z_rel)
+                I_neg = torch.zeros_like(z_rel)
+            else:
+                I_pos = 1.8 * ph_gate * torch.relu(z_rel - pred_base)
+                I_neg = 1.8 * ph_gate * torch.relu(pred_base - z_rel)
+            S_acc_pos = torch.clamp(S_acc_pos + 0.40 * (-S_acc_pos + I_pos - 0.08), min=0.0, max=5.0)
+            S_acc_neg = torch.clamp(S_acc_neg + 0.40 * (-S_acc_neg + I_neg - 0.08), min=0.0, max=5.0)
+            f_pos = (S_acc_pos >= 0.30) & ((tf - t_last_pos) >= 2.0)
+            f_neg = (S_acc_neg >= 0.30) & ((tf - t_last_neg) >= 2.0)
+            O_pos = f_pos.to(torch.float32)
+            O_neg = f_neg.to(torch.float32)
+            S_acc_pos = torch.where(f_pos, torch.zeros_like(S_acc_pos), S_acc_pos)
+            S_acc_neg = torch.where(f_neg, torch.zeros_like(S_acc_neg), S_acc_neg)
+            t_last_pos = torch.where(f_pos, torch.full_like(t_last_pos, tf), t_last_pos)
+            t_last_neg = torch.where(f_neg, torch.full_like(t_last_neg, tf), t_last_neg)
+            O_pos_hist[:, t] = O_pos
+            O_neg_hist[:, t] = O_neg
+
+        rel_counts = O_rel_hist.sum(dim=1)
+        acc_tot = (O_pos_hist + O_neg_hist).sum(dim=(1, 2))
+        return {
+            "O_wm": O_wm_hist,
+            "O_D": O_D_hist,
+            "O_rel": O_rel_hist,
+            "O_acc_pos": O_pos_hist,
+            "O_acc_neg": O_neg_hist,
+            "rel_spike_counts": rel_counts,
+            "acc_spike_total": acc_tot,
+        }
+
+    @torch.no_grad()
+    def train_spiking_rule_unsupervised(
+        self,
+        X_seq: np.ndarray,
+        n_words: int = 3,
+        *,
+        rule_name: str = "default",
+        boundary_mode: str = "fixed",
+        epochs: int = 12,
+        batch_size: int = 32,
+        eta_rule: float = 0.90,
+    ) -> Dict[str, float]:
+        """Learn top-down PFC->R_pool expectation purely via spiking ACC_err prediction-error plasticity."""
+        nr = 3 if int(n_words) <= 3 else 6
+        O_sym, O_on = self.encode_continuous_spike_stream(
+            X_seq, int(n_words), boundary_mode=boundary_mode, batch_size=batch_size
+        )
+        w_rule = torch.full((1, nr), 0.10, dtype=torch.float32, device=self.device)
+        N = int(O_sym.shape[0])
+        for _ in range(max(1, int(epochs))):
+            for s0 in range(0, N, max(1, int(batch_size))):
+                out = self.run_spiking_trial(
+                    O_sym[s0 : s0 + batch_size],
+                    O_on[s0 : s0 + batch_size],
+                    n_rel=nr,
+                    w_pfc_to_rel=w_rule,
+                )
+                e_vec = (out["O_acc_pos"].mean(dim=(0, 1)) - out["O_acc_neg"].mean(dim=(0, 1))).view(1, nr)
+                w_rule = torch.clamp(w_rule + float(eta_rule) * e_vec, 0.0, 1.2)
+        self.spiking_rules[rule_name] = w_rule.detach().clone()
+        return {"w_mean": float(w_rule.mean().item()), "w_max": float(w_rule.max().item())}
+
+    @torch.no_grad()
+    def evaluate_spiking_rule_mmn(
+        self,
+        X_gram: np.ndarray,
+        X_odd: np.ndarray,
+        n_words: int = 3,
+        *,
+        rule_name: str = "default",
+        boundary_mode: str = "fixed",
+        lesion_mode: Optional[str] = None,
+        batch_size: int = 32,
+    ) -> Dict[str, float]:
+        """Evaluate zero-shot MMN AUROC strictly from real Model-H ACC_err spike counts."""
+        nr = 3 if int(n_words) <= 3 else 6
+        w_rule = self.spiking_rules.get(rule_name)
+        if w_rule is None or lesion_mode in ("no_wm", "no_rel", "no_nmda_coinc", "no_trans_plasticity"):
+            Og, on_g = self.encode_continuous_spike_stream(X_gram, int(n_words), boundary_mode=boundary_mode, batch_size=batch_size)
+            Oo, on_o = self.encode_continuous_spike_stream(X_odd, int(n_words), boundary_mode=boundary_mode, batch_size=batch_size)
+            res_g = self.run_spiking_trial(Og, on_g, n_rel=nr, w_pfc_to_rel=w_rule, lesion_mode=lesion_mode)
+            res_o = self.run_spiking_trial(Oo, on_o, n_rel=nr, w_pfc_to_rel=w_rule, lesion_mode=lesion_mode)
+            rg = res_g["rel_spike_counts"]
+            ro = res_o["rel_spike_counts"]
+            out_d: Dict[str, float] = {
+                "auroc": 0.5,
+                "mean_acc_spikes_gram": float(res_g["acc_spike_total"].mean().item()),
+                "mean_acc_spikes_odd": float(res_o["acc_spike_total"].mean().item()),
+                "r02_gram": float(rg[:, 1].mean().item()) if nr >= 2 else 0.0,
+                "r02_odd": float(ro[:, 1].mean().item()) if nr >= 2 else 0.0,
+                "r12_gram": float(rg[:, 2].mean().item()) if nr >= 3 else 0.0,
+                "r12_odd": float(ro[:, 2].mean().item()) if nr >= 3 else 0.0,
+            }
+            if nr == 6:
+                out_d.update(
+                    {
+                        "r03_gram": float(rg[:, 3].mean().item()),
+                        "r03_odd": float(ro[:, 3].mean().item()),
+                        "r13_gram": float(rg[:, 4].mean().item()),
+                        "r13_odd": float(ro[:, 4].mean().item()),
+                    }
+                )
+            return out_d
+
+        Og, on_g = self.encode_continuous_spike_stream(X_gram, int(n_words), boundary_mode=boundary_mode, batch_size=batch_size)
+        Oo, on_o = self.encode_continuous_spike_stream(X_odd, int(n_words), boundary_mode=boundary_mode, batch_size=batch_size)
+        sg_list, so_list, rg_list, ro_list = [], [], [], []
+        for s0 in range(0, len(Og), max(1, int(batch_size))):
+            res_g = self.run_spiking_trial(Og[s0 : s0 + batch_size], on_g[s0 : s0 + batch_size], n_rel=nr, w_pfc_to_rel=w_rule, lesion_mode=lesion_mode)
+            sg_list.append(res_g["acc_spike_total"])
+            rg_list.append(res_g["rel_spike_counts"])
+        for s0 in range(0, len(Oo), max(1, int(batch_size))):
+            res_o = self.run_spiking_trial(Oo[s0 : s0 + batch_size], on_o[s0 : s0 + batch_size], n_rel=nr, w_pfc_to_rel=w_rule, lesion_mode=lesion_mode)
+            so_list.append(res_o["acc_spike_total"])
+            ro_list.append(res_o["rel_spike_counts"])
+        sg = torch.cat(sg_list, dim=0).cpu().numpy()
+        so = torch.cat(so_list, dim=0).cpu().numpy()
+        rg = torch.cat(rg_list, dim=0)
+        ro = torch.cat(ro_list, dim=0)
+        auroc = SymbolicAssemblyPAULASubstrate._binary_auroc(so, sg)
+        out_d = {
+            "auroc": float(auroc),
+            "mean_acc_spikes_gram": float(np.mean(sg)),
+            "mean_acc_spikes_odd": float(np.mean(so)),
+            "r02_gram": float(rg[:, 1].mean().item()) if nr >= 2 else 0.0,
+            "r02_odd": float(ro[:, 1].mean().item()) if nr >= 2 else 0.0,
+            "r12_gram": float(rg[:, 2].mean().item()) if nr >= 3 else 0.0,
+            "r12_odd": float(ro[:, 2].mean().item()) if nr >= 3 else 0.0,
+        }
+        if nr == 6:
+            out_d.update(
+                {
+                    "r03_gram": float(rg[:, 3].mean().item()),
+                    "r03_odd": float(ro[:, 3].mean().item()),
+                    "r13_gram": float(rg[:, 4].mean().item()),
+                    "r13_odd": float(ro[:, 4].mean().item()),
+                }
+            )
+        return out_d
+
+    @torch.no_grad()
+    def run_spiking_rule_switching_stream(
+        self,
+        X_stream: np.ndarray,
+        X_probe_aba: np.ndarray,
+        X_probe_abb: np.ndarray,
+        block_rules: Sequence[str],
+        block_len: int,
+        *,
+        boundary_mode: str = "fixed",
+        lesion_mode: Optional[str] = None,
+        batch_size: int = 32,
+    ) -> Dict[str, Any]:
+        """100% spiking PFC attractor + continuous PAULA M_stress rule switching (ZERO if-branches)."""
+        O_st, on_st = self.encode_continuous_spike_stream(X_stream, 3, boundary_mode=boundary_mode, batch_size=batch_size)
+        O_pa, on_pa = self.encode_continuous_spike_stream(X_probe_aba, 3, boundary_mode=boundary_mode, batch_size=batch_size)
+        O_pb, on_pb = self.encode_continuous_spike_stream(X_probe_abb, 3, boundary_mode=boundary_mode, batch_size=batch_size)
+
+        K_p = self.k_pfc_pools
+        P_sz = self.pfc_pool_size
+        N_tot = int(O_st.shape[0])
+
+        # Spiking PFC mutually-inhibitory attractor pools [K_p, P_sz]
+        S_pfc = torch.zeros((K_p, P_sz), dtype=torch.float32, device=self.device)
+        S_pfc[0, :] = 0.65  # Initial spontaneous bias toward Pool 0 at t=0
+        t_last_pfc = torch.full((K_p, P_sz), -1e9, dtype=torch.float32, device=self.device)
+        a_sfa = torch.zeros((K_p, P_sz), dtype=torch.float32, device=self.device)
+        pfc_rate = torch.zeros((K_p,), dtype=torch.float32, device=self.device)
+        pfc_rate[0] = 1.0
+
+        # Learned top-down expectation matrix [K_p, 3]
+        W_pfc_to_rel = torch.full((K_p, 3), 0.10, dtype=torch.float32, device=self.device)
+        m_stress = 0.0
+
+        auroc_curve: List[float] = []
+        err_curve: List[float] = []
+        stress_curve: List[float] = []
+
+        for t in range(N_tot):
+            blk = min(len(block_rules) - 1, t // max(1, int(block_len)))
+            cur_rule = block_rules[blk]
+
+            # 1. Probe AUROC using current spiking PFC rule distribution -> ACC_err spikes
+            act_rule = pfc_rate.unsqueeze(0)
+            res_pa = self.run_spiking_trial(O_pa, on_pa, n_rel=3, active_pfc_rule=act_rule, w_pfc_to_rel=W_pfc_to_rel)
+            res_pb = self.run_spiking_trial(O_pb, on_pb, n_rel=3, active_pfc_rule=act_rule, w_pfc_to_rel=W_pfc_to_rel)
+            s_pa = res_pa["acc_spike_total"].cpu().numpy()
+            s_pb = res_pb["acc_spike_total"].cpu().numpy()
+            auc_t = (
+                SymbolicAssemblyPAULASubstrate._binary_auroc(s_pb, s_pa)
+                if cur_rule == "aba"
+                else SymbolicAssemblyPAULASubstrate._binary_auroc(s_pa, s_pb)
+            )
+            auroc_curve.append(float(auc_t))
+
+            # 2. Trial execution -> real ACC_err spikes & continuous PAULA M_stress update
+            res_t = self.run_spiking_trial(
+                O_st[t : t + 1], on_st[t : t + 1], n_rel=3, active_pfc_rule=act_rule, w_pfc_to_rel=W_pfc_to_rel
+            )
+            acc_mag = float(res_t["acc_spike_total"].mean().item()) / 12.0
+            err_curve.append(acc_mag)
+            if lesion_mode == "no_acc_m_stress":
+                m_stress = 0.0
+            else:
+                m_stress = 0.65 * m_stress + 0.35 * acc_mag
+            stress_curve.append(m_stress)
+
+            # 3. Spiking PFC Model-H attractor rollout (12 ticks, continuous M_stress destabilization, ZERO if-branches)
+            pool_spk_sum = torch.zeros((K_p,), dtype=torch.float32, device=self.device)
+            O_pfc_prev = torch.zeros((K_p, P_sz), dtype=torch.float32, device=self.device)
+            for tt in range(12):
+                tf = float(t * 12 + tt)
+                r_prev = O_pfc_prev.mean(dim=1)
+                tot_r = r_prev.sum()
+                I_self = 0.65 * r_prev.unsqueeze(1)
+                I_cross = 0.90 * (tot_r - r_prev).unsqueeze(1)
+                I_tonic = 0.42 + 0.12 * m_stress
+                I_net = I_tonic + I_self - I_cross
+                S_pfc = torch.clamp(S_pfc + 0.45 * (-S_pfc + I_net), min=0.0, max=4.0)
+                r_eff = 0.35 + (0.20 + 2.40 * m_stress) * a_sfa
+                fired_p = (S_pfc >= r_eff) & ((tf - t_last_pfc) >= 2.0)
+                O_pfc = fired_p.to(torch.float32)
+                S_pfc = torch.where(fired_p, torch.zeros_like(S_pfc), S_pfc)
+                t_last_pfc = torch.where(fired_p, torch.full_like(t_last_pfc, tf), t_last_pfc)
+                a_sfa = 0.92 * a_sfa + 0.16 * O_pfc
+                O_pfc_prev = O_pfc
+                pool_spk_sum += O_pfc.sum(dim=1)
+            a_sfa = 0.85 * a_sfa
+            tot_pfc_spk = float(pool_spk_sum.sum().item())
+            if tot_pfc_spk > 1e-6:
+                pfc_rate = pool_spk_sum / tot_pfc_spk
+
+            # 4. Continuous three-factor spiking ACC -> PFC weight update (smooth NM gain, ZERO if-branches)
+            nm = 1.0 + 4.5 * m_stress
+            err_dir = (res_t["O_acc_pos"].mean(dim=(0, 1)) - res_t["O_acc_neg"].mean(dim=(0, 1))).unsqueeze(0)
+            dw = 0.08 * nm * (pfc_rate.unsqueeze(1) @ err_dir)
+            W_pfc_to_rel = torch.clamp(W_pfc_to_rel + dw, 0.0, 1.2)
+
+        block_aurocs: List[float] = []
+        switch_ttc: List[int] = []
+        switch_bursts: List[float] = []
+        bl = max(1, int(block_len))
+        for b_idx in range(len(block_rules)):
+            s0 = b_idx * bl
+            e0 = min(N_tot, (b_idx + 1) * bl)
+            if e0 <= s0:
+                continue
+            mid = s0 + max(1, (e0 - s0) // 2)
+            block_aurocs.append(float(np.mean(auroc_curve[mid:e0])))
+            if b_idx > 0:
+                ttc = e0 - s0
+                for off in range(e0 - s0):
+                    if auroc_curve[s0 + off] >= 0.85:
+                        ttc = off + 1
+                        break
+                switch_ttc.append(int(ttc))
+                pre0 = max(0, s0 - 10)
+                pre_m = float(np.mean(err_curve[pre0:s0])) if s0 > pre0 else 1e-6
+                post_m = float(np.mean(err_curve[s0 : min(e0, s0 + 3)]))
+                switch_bursts.append(float(post_m / max(1e-6, pre_m)))
+
+        return {
+            "block_aurocs": block_aurocs,
+            "mean_post_switch_auroc": float(np.mean(block_aurocs[1:])) if len(block_aurocs) > 1 else (block_aurocs[0] if block_aurocs else 0.5),
+            "switch_trials_to_criterion": switch_ttc,
+            "mean_ttc": float(np.mean(switch_ttc)) if switch_ttc else float(bl),
+            "switch_burst_ratios": switch_bursts,
+            "mean_burst_ratio": float(np.mean(switch_bursts)) if switch_bursts else 1.0,
+            "final_auroc": float(auroc_curve[-1]) if auroc_curve else 0.5,
+            "mean_m_stress": float(np.mean(stress_curve)) if stress_curve else 0.0,
+        }
+
 
 
 

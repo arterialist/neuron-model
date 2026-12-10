@@ -1588,6 +1588,264 @@ def test_online_pfc_surprise_gated_rule_switching():
     assert res_gated["mean_ttc"] < res_rigid["mean_ttc"]
 
 
+def test_ro_cosine_homeo_and_b1_streaming():
+    """Verify ro_cosine_homeo preserves readout column norm, kp_cos ~ 1.0, and B=1 streaming works cleanly."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(171)
+    T, C, K = 24, 16, 4
+    X_list, y_list = [], []
+    for i in range(48):
+        cls = i % K
+        x = (rng.random((T, C)) < 0.04).astype(np.float32) * 0.3
+        x[3:9, cls * 4 : cls * 4 + 2] = 1.0
+        x[12:18, cls * 4 + 2 : cls * 4 + 4] = 1.0
+        X_list.append(x)
+        y_list.append(cls)
+    X_np = np.stack(X_list, axis=0)
+    y_np = np.asarray(y_list, dtype=np.int64)
+
+    cfg = PAULASpikingConfig(
+        lambda_param=8.0,
+        r_base=0.35,
+        b_base=0.80,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="kolen_pollack_retro",
+        kp_rms_matched=True,
+        ro_cosine_homeo=True,
+        ro_cosine_gain=12.0,
+        ro_label_smooth=0.05,
+        local_rms_norm=True,
+        rms_beta=0.99,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_nonlin="bipolar_nmda",
+        eta_post=0.008,
+        eta_ro=0.025,
+        eta_delay=0.015,
+    )
+    net = PAULASpikingNetwork(C, [32], K, cfg=cfg, learn_hidden=True, hid_init_scale=3.8, seed=171)
+    xt = torch.from_numpy(X_np)
+    yt = torch.from_numpy(y_np)
+    for ep in range(6):
+        for i in range(len(xt)):
+            st = net.train_step_online(xt[i : i + 1], yt[i : i + 1])
+            assert np.isfinite(st["acc"]) and np.isfinite(st["spikes"])
+
+    acc = float((net.predict_scores(X_np, batch_size=16).argmax(axis=1) == y_np).mean() * 100.0)
+    assert acc >= 85.0, f"Expected B=1 ro_cosine_homeo acc >= 85%, got {acc:.2f}%"
+    cn = net.readout_layer.u_i_info.norm(dim=0)
+    tgt_n = 0.5 * float(np.sqrt(float(net.readout_layer.in_dim)))
+    assert float((cn - tgt_n).abs().max().item()) < 1e-4
+    kp_cos = float(
+        F.cosine_similarity(
+            net.readout_layer.u_i_info.reshape(-1),
+            net.readout_layer.u_i_retro.reshape(-1),
+            dim=0,
+        ).item()
+    )
+    assert kp_cos > 0.90, f"Expected KP cosine > 0.90 under ro_cosine_homeo, got {kp_cos:.3f}"
+
+
+def test_boundary_free_auto_hlop_and_auto_sleep():
+    """Verify autonomous task-boundary-free HLOP + Sleep triggers solely from internal surprise (0 external hooks)."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(172)
+    T, C = 24, 16
+    X_list, y_list = [], []
+    for cls in range(6):
+        for _ in range(32):
+            x = (rng.random((T, C)) < 0.04).astype(np.float32) * 0.25
+            ch0 = (cls * 2) % C
+            ch1 = (cls * 2 + 1) % C
+            x[4:10, ch0] = 1.0
+            x[12:18, ch1] = 1.0
+            X_list.append(x)
+            y_list.append(cls)
+    X_all = np.stack(X_list, axis=0)
+    y_all = np.asarray(y_list, dtype=np.int64)
+
+    cfg = PAULASpikingConfig(
+        lambda_param=6.0,
+        r_base=0.25,
+        b_base=0.70,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="aligned_retro",
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_nonlin="bipolar_nmda",
+        metaplastic_consolidation=True,
+        alpha_consol=2.5,
+        beta_consol=16.0,
+        cil_mode=True,
+        ro_norm_homeostasis=True,
+        cil_drift_free=True,
+        beta_col_shield=25.0,
+        neuron_consolidation=True,
+        novelty_recruit_bonus=0.20,
+        hlop_subspace_dim=16,
+        hlop_eta=0.04,
+        hlop_proj_strength=0.85,
+        hlop_online_streaming=True,
+        hlop_work_dim=4,
+        auto_sleep_enabled=True,
+        auto_sleep_mode="generative_src",
+        auto_sleep_steps=15,
+        wake_pred_observer=True,
+        eta_pred_aux=0.015,
+        surprise_trigger_delta=0.10,
+        surprise_min_steps=20,
+        surprise_warmup_steps=15,
+        eta_post=0.008,
+        eta_ro=0.05,
+        wd_ro=0.02,
+    )
+    net = PAULASpikingNetwork(C, [48], 6, cfg=cfg, learn_hidden=True, hid_init_scale=3.2, seed=172)
+
+    # Single flat continual stream: Task 0 -> Task 1 -> Task 2 with ZERO task-boundary calls!
+    stream_x, stream_y = [], []
+    for tid in range(3):
+        tm = (y_all >= 2 * tid) & (y_all < 2 * (tid + 1))
+        xt, yt = X_all[tm], y_all[tm]
+        for ep in range(12):
+            perm = rng.permutation(len(xt))
+            for s0 in range(0, len(xt), 16):
+                idx = perm[s0 : s0 + 16]
+                stream_x.append(xt[idx])
+                stream_y.append(yt[idx])
+
+    for xb, yb in zip(stream_x, stream_y):
+        net.train_step_online(torch.from_numpy(xb), torch.from_numpy(yb))
+
+    n_trig = len(net.auto_trigger_steps)
+    used_dims = int(net.hidden_layers[0]._hlop_used)
+    h_act = net.hidden_layers[0].H_sub[:used_dims]
+    gram = h_act @ h_act.T
+    assert 1 <= n_trig <= 6, f"Expected 1..6 autonomous surprise triggers, got {n_trig} at {net.auto_trigger_steps}"
+    assert used_dims >= 4 and float((gram - torch.eye(used_dims)).abs().max().item()) < 1e-4
+    acc = float((net.predict_scores(X_all, batch_size=32).argmax(axis=1) == y_all).mean() * 100.0)
+    assert acc >= 75.0, f"Expected boundary-free continual acc >= 75%, got {acc:.2f}%"
+
+
+def test_spiking_stage3_wm_nmda_coincidence_and_lesions():
+    """Verify 100% spiking Stage-3 circuit produces real {0,1} spikes, 0-shot ABBA/ABAB, and lesion dissociation."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
+
+    T1, C = 16, 12
+    pats = []
+    for k in range(6):
+        p = np.zeros((T1, C), dtype=np.float32)
+        p[2:7, (2 * k) % C] = 1.0
+        p[7:12, (2 * k + 1) % C] = 1.0
+        pats.append(p)
+    X_words = np.stack([pats[i % 6] for i in range(60)], axis=0)
+    y_words = np.asarray([i % 6 for i in range(60)], dtype=np.int64)
+
+    rng = np.random.default_rng(173)
+    tr_abba, te_abba, te_abab, te_abcd = [], [], [], []
+    for i in range(40):
+        a = i % 4
+        b = (a + 1 + int(rng.integers(0, 3))) % 4
+        tr_abba.append(np.concatenate([pats[a], pats[b], pats[b], pats[a]], axis=0))
+    for i in range(28):
+        a = 4 if (i % 2 == 0) else 5
+        b = 5 if a == 4 else 4
+        c = 0 if a == 4 else 1
+        d = 2 if a == 4 else 3
+        te_abba.append(np.concatenate([pats[a], pats[b], pats[b], pats[a]], axis=0))
+        te_abab.append(np.concatenate([pats[a], pats[b], pats[a], pats[b]], axis=0))
+        te_abcd.append(np.concatenate([pats[a], pats[b], pats[c], pats[d]], axis=0))
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C, h_sens=32, n_assemblies=24, k_asm=4, n_ro_windows=2, merge_dim=64, max_delay=6, n_branches=1, use_hdp_lpl=True, seed=173
+    )
+    sub.train_sensory_unsupervised(X_words, epochs=4, batch_size=16)
+    sub.train_assemblies_grounded(X_words, y_words, num_classes=6, epochs=14, batch_size=16)
+
+    circ = SpikingCognitivePAULACircuit(sub, n_wm_slots=3, t_word=14, seed=173)
+    O_sym, O_on = circ.encode_continuous_spike_stream(np.stack(te_abba[:4]), n_words=4)
+    trial_out = circ.run_spiking_trial(O_sym, O_on, n_rel=6)
+    for k_name in ("O_wm", "O_D", "O_rel", "O_acc_pos", "O_acc_neg"):
+        tens = trial_out[k_name]
+        assert torch.all((tens == 0.0) | (tens == 1.0)), f"{k_name} must be strictly binary {{0, 1}} spikes"
+    assert float(trial_out["O_wm"].sum().item()) > 0.0
+    assert float(trial_out["O_D"].sum().item()) > 0.0
+    assert float(trial_out["O_rel"].sum().item()) > 0.0
+
+    circ.train_spiking_rule_unsupervised(np.stack(tr_abba), n_words=4, rule_name="abba")
+    r_abab = circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba")
+    r_abcd = circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abcd), n_words=4, rule_name="abba")
+    assert r_abab["auroc"] > 0.90, f"Expected spiking ABBA vs ABAB > 0.90, got {r_abab['auroc']:.3f}"
+    assert r_abcd["auroc"] > 0.90, f"Expected spiking ABBA vs ABCD > 0.90, got {r_abcd['auroc']:.3f}"
+
+    assert circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba", lesion_mode="no_wm")["auroc"] == 0.50
+    assert circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba", lesion_mode="no_nmda_coinc")["auroc"] == 0.50
+    r_s0 = circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba", lesion_mode="no_wm_slot0")
+    assert r_s0["r03_gram"] == 0.0 and r_s0["r02_odd"] == 0.0
+
+
+def test_spiking_pfc_m_stress_rule_switching_no_if_branch():
+    """Verify cue-free spiking PFC attractor + continuous M_stress switching outperforms ACC-M_stress lesion."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
+
+    T1, C = 16, 12
+    pats = []
+    for k in range(6):
+        p = np.zeros((T1, C), dtype=np.float32)
+        p[2:7, (2 * k) % C] = 1.0
+        p[7:12, (2 * k + 1) % C] = 1.0
+        pats.append(p)
+    X_words = np.stack([pats[i % 6] for i in range(60)], axis=0)
+    y_words = np.asarray([i % 6 for i in range(60)], dtype=np.int64)
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C, h_sens=32, n_assemblies=24, k_asm=4, n_ro_windows=2, merge_dim=64, max_delay=6, n_branches=1, use_hdp_lpl=True, seed=174
+    )
+    sub.train_sensory_unsupervised(X_words, epochs=4, batch_size=16)
+    sub.train_assemblies_grounded(X_words, y_words, num_classes=6, epochs=14, batch_size=16)
+    circ = SpikingCognitivePAULACircuit(sub, n_wm_slots=3, t_word=14, seed=174)
+
+    rng = np.random.default_rng(174)
+    stream, p_aba, p_abb = [], [], []
+    bl = 30
+    for rule in ("aba", "abb", "aba"):
+        for _ in range(bl):
+            a, b = rng.choice(6, size=2, replace=False)
+            seq = [pats[a], pats[b], pats[a]] if rule == "aba" else [pats[a], pats[b], pats[b]]
+            stream.append(np.concatenate(seq, axis=0))
+    for _ in range(18):
+        a, b = rng.choice(6, size=2, replace=False)
+        p_aba.append(np.concatenate([pats[a], pats[b], pats[a]], axis=0))
+        p_abb.append(np.concatenate([pats[a], pats[b], pats[b]], axis=0))
+
+    res_intact = circ.run_spiking_rule_switching_stream(
+        np.stack(stream), np.stack(p_aba), np.stack(p_abb), ("aba", "abb", "aba"), bl
+    )
+    res_lesion = circ.run_spiking_rule_switching_stream(
+        np.stack(stream), np.stack(p_aba), np.stack(p_abb), ("aba", "abb", "aba"), bl, lesion_mode="no_acc_m_stress"
+    )
+    assert res_intact["mean_burst_ratio"] > 1.3, f"Expected ACC spike burst > 1.3, got {res_intact['mean_burst_ratio']:.2f}"
+    assert res_intact["block_aurocs"][1] > 0.85, f"Expected post-switch block AUROC > 0.85, got {res_intact['block_aurocs']}"
+    assert res_intact["mean_post_switch_auroc"] > res_lesion["mean_post_switch_auroc"]
+    assert res_intact["mean_m_stress"] > 0.02 and res_lesion["mean_m_stress"] == 0.0
+
+
+
 
 
 
