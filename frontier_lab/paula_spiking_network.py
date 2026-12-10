@@ -5980,5 +5980,447 @@ class SpikingCognitivePAULACircuit:
         }
 
 
+class SpikingHippocampalPAULAGraph:
+    """100% PAULA+ALERM Spiking Hippocampal CA3 + Cortical SWR Shortcut Relational Engine.
+
+    Pure local synaptic plasticity (0% backprop, 0% SVD, 0% graph search, 0% rank labels):
+      1. Auto-associative CA3 attractor (`W_auto, b_auto`) with unsupervised peer/dropout cleanup.
+      2. Asymmetric causal STDP transition (`W_fwd, b_fwd`) trained solely on adjacent `u -> v` pairs.
+      3. GABAergic end-of-episode stop interneuron (`w_stop, b_stop`) distinguishing trial-end silence.
+      4. Theta-paced spiking CA3 multi-hop algebraic replay (`O_ca3`, `O_stop`, SFA, Goal WM NMDA).
+      5. Offline spontaneous Sharp-Wave Ripple (SWR) sleep consolidation (`0%` stored replay data)
+         distilling multi-hop hippocampal trajectories into a 1-step cortical geometric shortcut (`W_sr`).
+    """
+
+    def __init__(
+        self,
+        substrate: SymbolicAssemblyPAULASubstrate,
+        *,
+        stop_thresh: float = 0.63,
+        seed: int = 11,
+    ):
+        self.substrate = substrate
+        self.A = int(substrate.n_assemblies)
+        self.k_asm = int(substrate.k_asm)
+        self.device = substrate.device
+        self.stop_thresh = float(stop_thresh)
+        self.seed = int(seed)
+        self._off_eye = (1.0 - torch.eye(self.A, dtype=torch.float32, device=self.device))
+
+        self.W_auto = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.b_auto = torch.full((1, self.A), -2.0, dtype=torch.float32, device=self.device)
+        self.v_auto = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.vb_auto = torch.zeros((1, self.A), dtype=torch.float32, device=self.device)
+
+        self.W_fwd = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.b_fwd = torch.full((1, self.A), -2.0, dtype=torch.float32, device=self.device)
+        self.v_fwd = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.vb_fwd = torch.zeros((1, self.A), dtype=torch.float32, device=self.device)
+
+        self.w_stop = torch.zeros((self.A, 1), dtype=torch.float32, device=self.device)
+        self.b_stop = torch.zeros((1, 1), dtype=torch.float32, device=self.device)
+        self.v_stop = torch.zeros((self.A, 1), dtype=torch.float32, device=self.device)
+        self.vb_stop = torch.zeros((1, 1), dtype=torch.float32, device=self.device)
+
+        self.W_sr = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.b_sr = torch.full((1, self.A), -2.0, dtype=torch.float32, device=self.device)
+        self.v_sr = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.vb_sr = torch.zeros((1, self.A), dtype=torch.float32, device=self.device)
+
+    @torch.no_grad()
+    def reset_synapses(self) -> None:
+        """Reset all hippocampal CA3, stop interneuron, and cortical SR shortcut synapses."""
+        for t_mat in (self.W_auto, self.v_auto, self.W_fwd, self.v_fwd, self.w_stop, self.v_stop, self.W_sr, self.v_sr):
+            t_mat.zero_()
+        for t_b in (self.vb_auto, self.vb_fwd, self.b_stop, self.v_stop, self.vb_stop, self.vb_sr):
+            t_b.zero_()
+        self.b_auto.fill_(-2.0)
+        self.b_fwd.fill_(-2.0)
+        self.b_sr.fill_(-2.0)
+
+    @staticmethod
+    def _kwta_spikes(S_mem: torch.Tensor, k: int) -> torch.Tensor:
+        """Emit strictly binary {0, 1} k-WTA cortical/hippocampal population spikes."""
+        _, idx = torch.topk(S_mem, k=min(int(k), int(S_mem.shape[1])), dim=1, largest=True)
+        return torch.zeros_like(S_mem).scatter_(1, idx, 1.0)
+
+    @staticmethod
+    def _rms_edir_step(
+        param: torch.Tensor,
+        v_rms: torch.Tensor,
+        grad: torch.Tensor,
+        lr: float,
+        *,
+        decay: float = 0.0,
+        clamp_lo: float = -3.5,
+        clamp_hi: float = 3.5,
+    ) -> None:
+        """Local postsynaptic RMS-normalized PAULA E_dir synaptic update."""
+        v_rms.mul_(0.90).add_(0.10 * (grad * grad))
+        upd = grad / (torch.sqrt(v_rms) + 1e-3) - float(decay) * param
+        param.add_(float(lr) * upd).clamp_(float(clamp_lo), float(clamp_hi))
+
+    @torch.no_grad()
+    def encode_words_binary_sdr(self, X_words: np.ndarray, *, batch_size: int = 64) -> torch.Tensor:
+        """Convert isolated word spectrograms into strictly binary {0, 1} Stage-2 SDR spikes."""
+        S = self.substrate.encode_sequence_assemblies(
+            X_words, 1, boundary_mode="fixed", batch_size=batch_size
+        )[0]
+        return (S > 1e-6).to(torch.float32)
+
+    @torch.no_grad()
+    def _clean_ca3_cue(self, s_raw: torch.Tensor, *, use_auto: bool = True) -> torch.Tensor:
+        O = s_raw.to(device=self.device, dtype=torch.float32).clone()
+        if use_auto:
+            for _ in range(2):
+                O = self._kwta_spikes(O @ self.W_auto + self.b_auto + 1.4 * s_raw, self.k_asm)
+        return O
+
+    @torch.no_grad()
+    def _step_ca3_hop(
+        self,
+        O_ca3: torch.Tensor,
+        a_sfa: torch.Tensor,
+        alive: torch.Tensor,
+        *,
+        no_stdp_fwd: bool = False,
+        no_sfa: bool = False,
+        no_auto: bool = False,
+        no_stop: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Advance one spiking theta replay cycle (4 LIF ticks) across CA3 & GABAergic O_stop."""
+        if no_stop:
+            O_stop = torch.zeros((O_ca3.shape[0], 1), dtype=torch.float32, device=self.device)
+        else:
+            p_stop = torch.sigmoid(O_ca3 @ self.w_stop + self.b_stop)
+            O_stop = (p_stop >= self.stop_thresh).to(torch.float32)
+            alive = alive * (1.0 - O_stop)
+
+        if no_stdp_fwd:
+            O_cur = torch.zeros_like(O_ca3)
+            a_next = 0.72 * a_sfa + 0.65 * O_ca3
+            return O_cur, a_next, alive, O_stop
+
+        I_fwd = O_ca3 @ self.W_fwd + self.b_fwd
+        S_mem = torch.zeros_like(O_ca3)
+        O_cur = torch.zeros_like(O_ca3)
+        for dt in range(4):
+            if dt < 2:
+                I_in = I_fwd - (0.75 * a_sfa + 0.45 * O_ca3 if not no_sfa else 0.0)
+            else:
+                I_auto = 0.0 if no_auto else 0.70 * (O_cur @ self.W_auto + self.b_auto)
+                I_in = I_auto + 0.85 * I_fwd - (0.40 * a_sfa if not no_sfa else 0.0)
+            S_mem = 0.35 * S_mem + 0.65 * I_in
+            O_cur = self._kwta_spikes(S_mem, self.k_asm) * alive
+        a_next = 0.72 * a_sfa + 0.65 * O_ca3
+        return O_cur, a_next, alive, O_stop
+
+    @torch.no_grad()
+    def train_adjacent_pairs_online(
+        self,
+        S_u_list: Sequence[torch.Tensor],
+        S_v_list: Sequence[torch.Tensor],
+        *,
+        epochs: int = 42,
+        n_per_pair: int = 64,
+        peer_cleanup: bool = True,
+        update_stop: bool = True,
+        reset: bool = True,
+        seed: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """Learn CA3 auto-attractor, asymmetric STDP edges, and stop interneuron from `u -> v` pairs only."""
+        if reset:
+            self.reset_synapses()
+        rng = np.random.default_rng(self.seed + 101 if seed is None else int(seed))
+        m_pairs = len(S_u_list)
+        if m_pairs == 0:
+            return {"w_fwd_rms": 0.0, "w_auto_rms": 0.0}
+
+        for ep in range(int(epochs)):
+            lrs = 0.25 + 0.75 * 0.5 * (1.0 + float(np.cos(np.pi * ep / float(max(1, epochs)))))
+            su_parts, sv_parts = [], []
+            for m in range(m_pairs):
+                um = S_u_list[m]
+                vm = S_v_list[m]
+                iu = rng.integers(0, len(um), size=n_per_pair)
+                iv = rng.integers(0, len(vm), size=n_per_pair)
+                su_parts.append(um[iu])
+                sv_parts.append(vm[iv])
+            su = torch.cat(su_parts, dim=0).to(device=self.device, dtype=torch.float32)
+            sv = torch.cat(sv_parts, dim=0).to(device=self.device, dtype=torch.float32)
+
+            # 1. Local PAULA E_dir CA3 auto-associative attractor cleanup
+            sb = torch.cat([su, sv], dim=0)
+            if peer_cleanup and len(sb) > 6:
+                G = sb @ sb.T
+                G.fill_diagonal_(-1e9)
+                _, nn_idx = torch.topk(G, k=min(5, len(sb) - 1), dim=1)
+                s_in = sb
+                s_targ = sb[nn_idx].mean(dim=1)
+            else:
+                s_in = sb * (torch.rand_like(sb) >= 0.30).to(torch.float32)
+                s_targ = sb
+            ea = s_targ - torch.sigmoid(s_in @ self.W_auto + self.b_auto)
+            ga = ((s_in.T @ ea) / float(len(sb))) * self._off_eye
+            wd_inc = 0.015 if reset else 0.0
+            blr_a = (0.045 * lrs) if reset else 0.0
+            self._rms_edir_step(self.W_auto, self.v_auto, ga, 0.045 * lrs, decay=wd_inc, clamp_lo=-3.5, clamp_hi=3.5)
+            self._rms_edir_step(self.b_auto, self.vb_auto, ea.mean(dim=0, keepdim=True), blr_a, clamp_lo=-4.5, clamp_hi=1.0)
+
+            # Denoised CA3 representations for downstream causal transition & stop learning
+            if (not reset) or (not peer_cleanup) or ep >= 6:
+                su_c = self._kwta_spikes(su @ self.W_auto + self.b_auto + 1.4 * su, self.k_asm)
+                sv_c = self._kwta_spikes(sv @ self.W_auto + self.b_auto + 1.4 * sv, self.k_asm)
+            else:
+                su_c, sv_c = su, sv
+
+            # 2. Asymmetric causal STDP transition: su_c -> sv_c (local PAULA E_dir)
+            ef = sv_c - torch.sigmoid(su_c @ self.W_fwd + self.b_fwd)
+            gf = ((su_c.T @ ef) / float(len(su_c))) * self._off_eye
+            blr_f = (0.055 * lrs) if reset else 0.0
+            self._rms_edir_step(self.W_fwd, self.v_fwd, gf, 0.055 * lrs, decay=wd_inc, clamp_lo=-3.5, clamp_hi=3.5)
+            self._rms_edir_step(self.b_fwd, self.vb_fwd, ef.mean(dim=0, keepdim=True), blr_f, clamp_lo=-4.5, clamp_hi=1.0)
+
+            # 3. GABAergic End-of-Episode Stop Interneuron (u -> 0, v -> 1 on initial episodes;
+            # on incremental bridge updates reset=False, keep v -> 0 if top-k outgoing CA3 already drives a successor)
+            if update_stop:
+                if reset:
+                    x_st = torch.cat([su_c, sv_c], dim=0)
+                    y_st = torch.cat(
+                        [torch.zeros((len(su_c), 1), device=self.device), torch.ones((len(sv_c), 1), device=self.device)],
+                        dim=0,
+                    )
+                else:
+                    has_succ = (
+                        torch.topk(torch.sigmoid(sv_c @ self.W_fwd + self.b_fwd), k=self.k_asm, dim=1)
+                        .values.mean(dim=1)
+                        >= 0.35
+                    )
+                    keep_v = sv_c[~has_succ]
+                    if len(keep_v) > 0:
+                        x_st = torch.cat([su_c, keep_v], dim=0)
+                        y_st = torch.cat(
+                            [torch.zeros((len(su_c), 1), device=self.device), torch.ones((len(keep_v), 1), device=self.device)],
+                            dim=0,
+                        )
+                    else:
+                        x_st = su_c
+                        y_st = torch.zeros((len(su_c), 1), device=self.device)
+                est = y_st - torch.sigmoid(x_st @ self.w_stop + self.b_stop)
+                gst = (x_st.T @ est) / float(len(x_st))
+                wd_st = 0.010 if reset else 0.0
+                self._rms_edir_step(self.w_stop, self.v_stop, gst, 0.060 * lrs, decay=wd_st, clamp_lo=-3.5, clamp_hi=3.5)
+                self._rms_edir_step(self.b_stop, self.vb_stop, est.mean(dim=0, keepdim=True), 0.060 * lrs if reset else 0.0, clamp_lo=-4.0, clamp_hi=2.0)
+
+        return {
+            "w_fwd_rms": float(torch.sqrt((self.W_fwd * self.W_fwd).mean()).item()),
+            "w_auto_rms": float(torch.sqrt((self.W_auto * self.W_auto).mean()).item()),
+        }
+
+    @torch.no_grad()
+    def measure_stop_probs(self, S_items_list: Sequence[torch.Tensor]) -> List[float]:
+        """Measure GABAergic O_stop firing probability across items."""
+        probs: List[float] = []
+        for s_it in S_items_list:
+            O_c = self._clean_ca3_cue(s_it.to(device=self.device, dtype=torch.float32), use_auto=True)
+            probs.append(float(torch.sigmoid(O_c @ self.w_stop + self.b_stop).mean().item()))
+        return probs
+
+    @torch.no_grad()
+    def run_algebraic_replay_batch(
+        self,
+        s_cue: torch.Tensor,
+        s_goal: torch.Tensor,
+        *,
+        n_hops: int = 6,
+        lesion_mode: Optional[str] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Run online multi-hop spiking CA3 replay + NMDA coincidence against held Goal WM."""
+        no_auto = lesion_mode == "no_auto_attractor"
+        no_sfa = lesion_mode == "no_sfa"
+        no_stop = lesion_mode == "no_stop_gate"
+        no_stdp = lesion_mode == "no_stdp_fwd"
+        no_nmda = lesion_mode == "no_goal_nmda"
+
+        O_ca3 = self._clean_ca3_cue(s_cue, use_auto=(not no_auto))
+        V_dist = self._clean_ca3_cue(s_goal, use_auto=(not no_auto))
+        B = int(O_ca3.shape[0])
+        a_sfa = torch.zeros((B, self.A), dtype=torch.float32, device=self.device)
+        alive = torch.ones((B, 1), dtype=torch.float32, device=self.device)
+
+        O_ca3_hist = torch.zeros((B, int(n_hops), self.A), dtype=torch.float32, device=self.device)
+        O_stop_hist = torch.zeros((B, int(n_hops), 1), dtype=torch.float32, device=self.device)
+        hit_score = torch.zeros((B,), dtype=torch.float32, device=self.device)
+        hit_lat = torch.full((B,), float(int(n_hops) + 1), dtype=torch.float32, device=self.device)
+
+        coinc_floor = 0.25 * float(self.k_asm)
+        coinc_lat_th = 0.45 * float(self.k_asm)
+        gam = 1.0
+        for h in range(int(n_hops)):
+            O_ca3, a_sfa, alive, O_stop = self._step_ca3_hop(
+                O_ca3,
+                a_sfa,
+                alive,
+                no_stdp_fwd=no_stdp,
+                no_sfa=no_sfa,
+                no_auto=no_auto,
+                no_stop=no_stop,
+            )
+            O_ca3_hist[:, h] = O_ca3
+            O_stop_hist[:, h] = O_stop
+            coinc = torch.zeros((B,), dtype=torch.float32, device=self.device) if no_nmda else (O_ca3 * V_dist).sum(dim=1)
+            hit_score = torch.maximum(hit_score, torch.relu(coinc - coinc_floor) * gam)
+            first_hit = (coinc >= coinc_lat_th) & (hit_lat > float(n_hops))
+            hit_lat = torch.where(first_hit, torch.full_like(hit_lat, float(h + 1)), hit_lat)
+            gam *= 0.90
+
+        return {
+            "O_ca3": O_ca3_hist,
+            "O_stop": O_stop_hist,
+            "hit_score": hit_score,
+            "hit_lat": hit_lat,
+        }
+
+    @torch.no_grad()
+    def consolidate_swr_sleep(
+        self,
+        *,
+        epochs: int = 45,
+        n_ripples: int = 192,
+        n_hops: int = 6,
+        seed: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """Spontaneous Sharp-Wave Ripple (SWR) offline sleep consolidation (0% stored replay data)."""
+        self.W_sr.zero_()
+        self.b_sr.fill_(-2.0)
+        self.v_sr.zero_()
+        self.vb_sr.zero_()
+        gen = torch.Generator(device="cpu").manual_seed(self.seed + 808 if seed is None else int(seed))
+        B_rip = int(n_ripples)
+        for ep in range(int(epochs)):
+            lrs = 0.30 + 0.70 * 0.5 * (1.0 + float(np.cos(np.pi * ep / float(max(1, epochs)))))
+            noise = torch.randn((B_rip, self.A), generator=gen, dtype=torch.float32).to(self.device)
+            O0 = self._kwta_spikes(noise, self.k_asm)
+            for _ in range(4):
+                O0 = self._kwta_spikes(O0 @ self.W_auto + self.b_auto, self.k_asm)
+
+            O_cur = O0.clone()
+            a_sfa = torch.zeros((B_rip, self.A), dtype=torch.float32, device=self.device)
+            alive = torch.ones((B_rip, 1), dtype=torch.float32, device=self.device)
+            targ = torch.zeros((B_rip, self.A), dtype=torch.float32, device=self.device)
+            gam = 1.0
+            for _ in range(int(n_hops)):
+                O_cur, a_sfa, alive, _ = self._step_ca3_hop(O_cur, a_sfa, alive)
+                targ = torch.clamp(targ + gam * O_cur, 0.0, 1.0)
+                gam *= 0.88
+
+            esr = targ - torch.sigmoid(O0 @ self.W_sr + self.b_sr)
+            gsr = ((O0.T @ esr) / float(B_rip)) * self._off_eye
+            self._rms_edir_step(self.W_sr, self.v_sr, gsr, 0.055 * lrs, decay=0.015, clamp_lo=-3.5, clamp_hi=3.5)
+            self._rms_edir_step(self.b_sr, self.vb_sr, esr.mean(dim=0, keepdim=True), 0.055 * lrs, clamp_lo=-4.5, clamp_hi=1.0)
+
+        return {"w_sr_rms": float(torch.sqrt((self.W_sr * self.W_sr).mean()).item())}
+
+    @torch.no_grad()
+    def run_geometric_1step_batch(
+        self,
+        s_cue: torch.Tensor,
+        s_goal: torch.Tensor,
+        *,
+        use_sr: bool = True,
+        lesion_mode: Optional[str] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """1-step Geometric shortcut inference via consolidated cortical `W_sr` + Goal WM NMDA."""
+        no_auto = lesion_mode == "no_auto_attractor"
+        no_stdp = lesion_mode == "no_stdp_fwd"
+        no_nmda = lesion_mode == "no_goal_nmda"
+
+        O_cue = self._clean_ca3_cue(s_cue, use_auto=(not no_auto))
+        V_dist = self._clean_ca3_cue(s_goal, use_auto=(not no_auto))
+        if no_stdp:
+            O_sr = torch.zeros_like(O_cue)
+        else:
+            W_use, b_use = (self.W_sr, self.b_sr) if use_sr else (self.W_fwd, self.b_fwd)
+            O_sr = ((O_cue @ W_use + b_use) >= -0.70).to(torch.float32)
+        score = torch.zeros((O_cue.shape[0],), dtype=torch.float32, device=self.device) if no_nmda else (O_sr * V_dist).sum(dim=1)
+        return {"O_sr": O_sr, "score": score}
+
+    @torch.no_grad()
+    def evaluate_transitive_chain(
+        self,
+        S_te: torch.Tensor,
+        te_by_d: Sequence[np.ndarray],
+        chain: Sequence[int],
+        *,
+        mode: str = "algebraic",
+        n_hops: int = 6,
+        n_q: int = 40,
+        lesion_mode: Optional[str] = None,
+        seed: int = 11,
+    ) -> Dict[str, float]:
+        """Evaluate zero-shot asymmetric transitive inference across all chain pairs (i < j)."""
+        rng = np.random.default_rng(int(seed))
+        L = len(chain)
+        by_d_acc: Dict[int, List[float]] = {d: [] for d in range(1, L)}
+        by_d_lat: Dict[int, List[float]] = {d: [] for d in range(1, L)}
+        interior: List[float] = []
+
+        for i in range(L):
+            for j in range(i + 1, L):
+                d = j - i
+                ui = rng.choice(te_by_d[chain[i]], size=n_q, replace=True)
+                vi = rng.choice(te_by_d[chain[j]], size=n_q, replace=True)
+                su = S_te[ui].to(device=self.device, dtype=torch.float32)
+                sv = S_te[vi].to(device=self.device, dtype=torch.float32)
+
+                if mode == "algebraic":
+                    rf = self.run_algebraic_replay_batch(su, sv, n_hops=n_hops, lesion_mode=lesion_mode)
+                    rr = self.run_algebraic_replay_batch(sv, su, n_hops=n_hops, lesion_mode=lesion_mode)
+                    sf, sr = rf["hit_score"], rr["hit_score"]
+                    vl = rf["hit_lat"][rf["hit_lat"] <= float(n_hops)]
+                    if len(vl) > 0:
+                        by_d_lat[d].append(float(vl.mean().item()))
+                elif mode in ("geometric", "control_1step"):
+                    use_sr = mode == "geometric"
+                    sf = self.run_geometric_1step_batch(su, sv, use_sr=use_sr, lesion_mode=lesion_mode)["score"]
+                    sr = self.run_geometric_1step_batch(sv, su, use_sr=use_sr, lesion_mode=lesion_mode)["score"]
+                    by_d_lat[d].append(1.0)
+                else:
+                    raise ValueError(f"Unknown transitive evaluation mode: {mode}")
+
+                acc = float(((sf > sr).to(torch.float32) + 0.5 * (sf == sr).to(torch.float32)).mean().item()) * 100.0
+                by_d_acc[d].append(acc)
+                if 1 <= i and j <= L - 2 and d >= 2:
+                    interior.append(acc)
+
+        non_adj = [a for d in range(2, L) for a in by_d_acc[d]]
+        out: Dict[str, float] = {
+            "non_adj_acc": float(np.mean(non_adj)) if non_adj else 50.0,
+            "interior_acc": float(np.mean(interior)) if interior else 50.0,
+        }
+        dists = list(range(1, L))
+        d_accs = [float(np.mean(by_d_acc[d])) for d in dists]
+        d_lats = [float(np.mean(by_d_lat[d])) if by_d_lat[d] else float(n_hops + 1) for d in dists]
+        for d, ac, lt in zip(dists, d_accs, d_lats):
+            out[f"d{d}_acc"] = ac
+            out[f"d{d}_lat"] = lt
+
+        # Linear SDE accuracy slope vs symbolic distance & latency-distance correlation
+        dx = np.asarray(dists, dtype=np.float64)
+        ya = np.asarray(d_accs, dtype=np.float64)
+        var_x = float(np.var(dx))
+        out["sde_slope"] = float(np.cov(dx, ya, ddof=0)[0, 1] / var_x) if var_x > 1e-9 else 0.0
+
+        valid_pairs = [(float(d), float(np.mean(by_d_lat[d]))) for d in dists if len(by_d_lat[d]) > 0]
+        if len(valid_pairs) >= 2 and np.std([p[1] for p in valid_pairs]) > 1e-6:
+            vx = np.asarray([p[0] for p in valid_pairs], dtype=np.float64)
+            vy = np.asarray([p[1] for p in valid_pairs], dtype=np.float64)
+            out["latency_distance_corr"] = float(np.corrcoef(vx, vy)[0, 1])
+        else:
+            out["latency_distance_corr"] = 0.0
+        return out
+
+
+
 
 

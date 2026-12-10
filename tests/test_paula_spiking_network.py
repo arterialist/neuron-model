@@ -2077,6 +2077,133 @@ def test_local_synaptic_scaling_homeostasis_anchors_rate():
     assert kp_cos > 0.85, f"Expected kp_cos > 0.85 with synaptic_scaling_homeo, got {kp_cos:.3f}"
 
 
+def _make_synthetic_sdr_vocab(rng: np.random.Generator, n_items: int = 6, A: int = 48, k_asm: int = 6, n_per_item: int = 32):
+    """Create disjoint noisy binary SDR clusters for unit testing spiking hippocampal graphs."""
+    import torch
+
+    S_all = []
+    by_item: list[np.ndarray] = []
+    offset = 0
+    for c in range(n_items):
+        base = np.zeros(A, dtype=np.float32)
+        base[c * k_asm : (c + 1) * k_asm] = 1.0
+        idxs = []
+        for _ in range(n_per_item):
+            s = base.copy()
+            # 1 bit flip noise while keeping exact k_asm SDR count
+            drop_i = int(rng.integers(c * k_asm, (c + 1) * k_asm))
+            add_i = int(rng.integers(0, A))
+            s[drop_i] = 0.0
+            s[add_i] = 1.0
+            S_all.append(s)
+            idxs.append(offset)
+            offset += 1
+        by_item.append(np.asarray(idxs, dtype=np.int64))
+    return torch.from_numpy(np.stack(S_all, axis=0)), by_item
+
+
+def test_spiking_hippocampal_paula_transitive_inference_and_swr_sleep():
+    """Verify binary spiking CA3 replay, latency-distance scaling, causal lesions, and 0%-data SWR sleep."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+
+    A, k_asm, N_items = 48, 6, 6
+    rng = np.random.default_rng(191)
+    S_te, by_item = _make_synthetic_sdr_vocab(rng, n_items=N_items, A=A, k_asm=k_asm, n_per_item=36)
+
+    sub = SymbolicAssemblyPAULASubstrate(16, h_sens=16, n_assemblies=A, k_asm=k_asm, flat_sdr=True, seed=191)
+    hp = SpikingHippocampalPAULAGraph(sub, stop_thresh=0.63, seed=191)
+    chain = [0, 1, 2, 3, 4, 5]
+    Su = [S_te[by_item[chain[i]]] for i in range(N_items - 1)]
+    Sv = [S_te[by_item[chain[i + 1]]] for i in range(N_items - 1)]
+    hp.train_adjacent_pairs_online(Su, Sv, epochs=40, n_per_pair=32, peer_cleanup=True, seed=191)
+
+    rb = hp.run_algebraic_replay_batch(S_te[by_item[0][:8]], S_te[by_item[4][:8]], n_hops=5)
+    assert torch.all((rb["O_ca3"] == 0.0) | (rb["O_ca3"] == 1.0)), "O_ca3 must stay strictly binary {0, 1}"
+    assert torch.all((rb["O_stop"] == 0.0) | (rb["O_stop"] == 1.0)), "O_stop must stay strictly binary {0, 1}"
+
+    alg = hp.evaluate_transitive_chain(S_te, by_item, chain, mode="algebraic", n_hops=5, n_q=28, seed=191)
+    assert alg["non_adj_acc"] > 85.0, f"Expected Algebraic non_adj_acc > 85%, got {alg['non_adj_acc']:.1f}%"
+    assert alg["interior_acc"] > 85.0, f"Expected Algebraic interior_acc > 85%, got {alg['interior_acc']:.1f}%"
+    assert alg["d4_lat"] > alg["d1_lat"] + 1.5, f"Expected linear replay latency scaling d4_lat({alg['d4_lat']:.2f}) > d1_lat({alg['d1_lat']:.2f})+1.5"
+
+    # Offline SWR sleep (0% stored data)
+    ctrl = hp.evaluate_transitive_chain(S_te, by_item, chain, mode="control_1step", n_hops=5, n_q=28, seed=191)
+    hp.consolidate_swr_sleep(epochs=42, n_ripples=160, n_hops=5, seed=191)
+    gs = hp.run_geometric_1step_batch(S_te[by_item[0][:8]], S_te[by_item[4][:8]], use_sr=True)
+    assert torch.all((gs["O_sr"] == 0.0) | (gs["O_sr"] == 1.0)), "O_sr must stay strictly binary {0, 1}"
+    geom = hp.evaluate_transitive_chain(S_te, by_item, chain, mode="geometric", n_hops=5, n_q=28, seed=191)
+    assert geom["non_adj_acc"] > 85.0, f"Expected SWR Geometric non_adj_acc > 85%, got {geom['non_adj_acc']:.1f}%"
+    assert ctrl["non_adj_acc"] < 60.0, f"Expected 1-step Control without sleep < 60%, got {ctrl['non_adj_acc']:.1f}%"
+
+    # Causal lesions must drop performance cleanly
+    l_stdp = hp.evaluate_transitive_chain(S_te, by_item, chain, mode="algebraic", n_hops=5, n_q=20, lesion_mode="no_stdp_fwd", seed=191)
+    l_nmda = hp.evaluate_transitive_chain(S_te, by_item, chain, mode="algebraic", n_hops=5, n_q=20, lesion_mode="no_goal_nmda", seed=191)
+    assert l_stdp["non_adj_acc"] == 50.0 and l_nmda["non_adj_acc"] == 50.0
+
+
+def test_spiking_hippocampal_paula_disjoint_bridge_stitching():
+    """Verify zero-retraining cross-chain insight after observing a single bridge edge (C -> D)."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+
+    A, k_asm, N_items = 48, 6, 6
+    rng = np.random.default_rng(192)
+    S_te, by_item = _make_synthetic_sdr_vocab(rng, n_items=N_items, A=A, k_asm=k_asm, n_per_item=36)
+
+    sub = SymbolicAssemblyPAULASubstrate(16, h_sens=16, n_assemblies=A, k_asm=k_asm, flat_sdr=True, seed=192)
+    hp = SpikingHippocampalPAULAGraph(sub, stop_thresh=0.63, seed=192)
+
+    # Disjoint chains: (0->1->2) and (3->4->5)
+    disj_edges = [(0, 1), (1, 2), (3, 4), (4, 5)]
+    hp.train_adjacent_pairs_online(
+        [S_te[by_item[u]] for u, _ in disj_edges],
+        [S_te[by_item[v]] for _, v in disj_edges],
+        epochs=40,
+        n_per_pair=32,
+        peer_cleanup=True,
+        seed=192,
+    )
+
+    def _cross_acc(mode: str) -> float:
+        accs = []
+        for i in (0, 1, 2):
+            for j in (3, 4, 5):
+                if i == 2 and j == 3:
+                    continue
+                ui = rng.choice(by_item[i], size=24, replace=True)
+                vi = rng.choice(by_item[j], size=24, replace=True)
+                if mode == "algebraic":
+                    sf = hp.run_algebraic_replay_batch(S_te[ui], S_te[vi], n_hops=5)["hit_score"]
+                    sr = hp.run_algebraic_replay_batch(S_te[vi], S_te[ui], n_hops=5)["hit_score"]
+                else:
+                    sf = hp.run_geometric_1step_batch(S_te[ui], S_te[vi], use_sr=True)["score"]
+                    sr = hp.run_geometric_1step_batch(S_te[vi], S_te[ui], use_sr=True)["score"]
+                accs.append(float(((sf > sr).to(torch.float32) + 0.5 * (sf == sr).to(torch.float32)).mean().item()) * 100.0)
+        return float(np.mean(accs))
+
+    before_alg = _cross_acc("algebraic")
+    assert before_alg < 65.0, f"Expected pre-bridge cross-chain ~chance (<65%), got {before_alg:.1f}%"
+
+    # Expose ONLY single bridge (2 -> 3), ZERO retraining of Chain 1 or Chain 2
+    hp.train_adjacent_pairs_online(
+        [S_te[by_item[2]]],
+        [S_te[by_item[3]]],
+        epochs=20,
+        n_per_pair=32,
+        peer_cleanup=True,
+        update_stop=True,
+        reset=False,
+        seed=192,
+    )
+    after_alg = _cross_acc("algebraic")
+    hp.consolidate_swr_sleep(epochs=42, n_ripples=160, n_hops=5, seed=192)
+    after_geom = _cross_acc("geometric")
+    assert after_alg > 80.0, f"Expected post-bridge Algebraic > 80%, got {after_alg:.1f}%"
+    assert after_geom > 80.0, f"Expected post-bridge SWR Geometric > 80%, got {after_geom:.1f}%"
+
+
+
 
 
 
