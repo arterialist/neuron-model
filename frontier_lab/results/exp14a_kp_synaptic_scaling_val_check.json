@@ -1,0 +1,60 @@
+{
+  "seed": 11,
+  "split": "shd_val_speakers_0_1",
+  "rungs": {
+    "L0_Ref_K0_Aligned_384": {
+      "acc": 69.76872246696036,
+      "mean_spikes": 6.613856210708618,
+      "acc_per_spike": 10.548871980917353,
+      "hidden_m": 0.04123700764030218,
+      "kp_ro_cos": 0.06684932857751846,
+      "time_s": 1525.4,
+      "sep_raw": 45.64977973568282,
+      "sep_rand_proj": 39.81277533039648,
+      "sep_hidden": 67.51101321585902,
+      "delta_vs_raw": 21.861233480176203,
+      "delta_vs_null": 27.698237885462547,
+      "passes_hard_gate": true,
+      "fisher_ratio": 1.2931975236120965,
+      "centroid_cos_margin": 0.015057308446272486,
+      "participation_ratio": 5.823076988599246
+    },
+    "L1_KP_Matched_512_SynScale_NoAug": {
+      "acc": 51.541850220264315,
+      "mean_spikes": 3.0246160888671874,
+      "acc_per_spike": 17.040790865980064,
+      "hidden_m": 0.04517810501158238,
+      "kp_ro_cos": 0.9999963641166687,
+      "time_s": 1865.3,
+      "sep_raw": 45.64977973568282,
+      "sep_rand_proj": 42.34581497797357,
+      "sep_hidden": 65.19823788546255,
+      "delta_vs_raw": 19.548458149779727,
+      "delta_vs_null": 22.85242290748898,
+      "passes_hard_gate": true,
+      "fisher_ratio": 1.3342588634068724,
+      "centroid_cos_margin": 0.01725618780131025,
+      "participation_ratio": 5.49917736095288
+    },
+    "L2_KP_Matched_512_SynScale_Stoch": {
+      "acc": 50.936123348017624,
+      "mean_spikes": 2.7625863647460935,
+      "acc_per_spike": 18.43783926469177,
+      "hidden_m": 0.046014564968645574,
+      "kp_ro_cos": 0.9999995827674866,
+      "time_s": 1854.9,
+      "sep_raw": 45.64977973568282,
+      "sep_rand_proj": 42.34581497797357,
+      "sep_hidden": 63.931718061674005,
+      "delta_vs_raw": 18.281938325991185,
+      "delta_vs_null": 21.585903083700437,
+      "passes_hard_gate": true,
+      "fisher_ratio": 1.319742204593266,
+      "centroid_cos_margin": 0.016703436467251153,
+      "participation_ratio": 5.610852218354062
+    }
+  },
+  "promoted": false,
+  "diagnostic_conclusion": "HARD_STOP_TRIGGERED: Rate-anchored KP still lags L0 by >2 pts or exceeds sp=7.5; rules out raw firing-rate creep as sole cause of KP-readout generalization gap.",
+  "total_time_s": 1867.0
+}

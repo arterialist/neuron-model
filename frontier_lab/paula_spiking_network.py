@@ -220,28 +220,33 @@ class PAULASpikingConfig:
     surprise_min_steps: int = 30
     surprise_warmup_steps: int = 25
 
+    # --- Round 14 Local Synaptic Scaling Rate Homeostasis (opt-in) ---
+    synaptic_scaling_homeo: bool = False
+    syn_scale_eta: float = 0.03
+
 
 class OnlineEIDecorrelator:
-    """Strictly online causal anti-Hebbian E-I lateral decorrelator (0% labels, 0% backprop).
+    """Strictly online causal anti-Hebbian E-I lateral decorrelator (0% labels, 0% backprop, 0% SVD).
 
-    Tracks running feature mean/variance causally and adapts lateral inhibitory weights
-    W_inh via local correlation suppression so correlated channels separate cleanly.
+    Tracks running feature mean causally and adapts lateral inhibitory weights W_inh
+    via local Földiák anti-Hebbian correlation suppression on centered features.
     """
 
     def __init__(
         self,
         dim: int,
         *,
-        eta: float = 0.02,
-        alpha: float = 0.45,
+        eta: float = 0.15,
+        alpha: float = 1.0,
+        decay: float = 0.01,
         device: Optional[torch.device] = None,
     ):
         self.dim = int(dim)
         self.eta = float(eta)
         self.alpha = float(alpha)
+        self.decay = float(decay)
         self.device = device if device is not None else torch.device("cpu")
         self.mu = torch.zeros(self.dim, dtype=torch.float32, device=self.device)
-        self.var = torch.ones(self.dim, dtype=torch.float32, device=self.device)
         self.W_inh = torch.zeros((self.dim, self.dim), dtype=torch.float32, device=self.device)
         eye = torch.eye(self.dim, dtype=torch.float32, device=self.device)
         self.off_diag_mask = 1.0 - eye
@@ -251,22 +256,45 @@ class OnlineEIDecorrelator:
     def transform(self, z: torch.Tensor, *, update: bool = False) -> torch.Tensor:
         if update:
             b_mean = z.mean(dim=0)
-            b_var = z.var(dim=0, unbiased=False) + 1e-3 if z.shape[0] > 1 else torch.ones_like(b_mean)
             if not self.initialized:
                 self.mu.copy_(b_mean)
-                self.var.copy_(b_var)
                 self.initialized = True
             else:
-                self.mu.mul_(0.98).add_(0.02 * b_mean)
-                self.var.mul_(0.98).add_(0.02 * b_var)
-        var_floor = torch.maximum(self.var, 0.25 * self.var.mean()) + 1e-2
-        z0 = torch.clamp((z - self.mu.unsqueeze(0)) / torch.sqrt(var_floor.unsqueeze(0)), -5.0, 5.0)
-        y = z0 - self.alpha * (z0 @ self.W_inh)
+                self.mu.mul_(0.96).add_(0.04 * b_mean)
+        fc = z - self.mu.unsqueeze(0)
+        y = fc - self.alpha * (fc @ self.W_inh)
         if update and z.shape[0] > 1:
-            cov = (y.T @ y) / float(z.shape[0])
-            cov_off = cov * self.off_diag_mask
-            self.W_inh = torch.clamp(self.W_inh + self.eta * (cov_off - self.W_inh), -0.5, 0.5) * self.off_diag_mask
+            cov_off = ((y.T @ y) / float(z.shape[0])) * self.off_diag_mask
+            self.W_inh = (
+                torch.clamp(self.W_inh + self.eta * cov_off - self.decay * self.W_inh, -0.5, 0.5)
+                * self.off_diag_mask
+            )
         return y
+
+    @torch.no_grad()
+    def fit_online_epochs(self, feats_raw: torch.Tensor, *, steps: int = 100, batch_size: int = 256) -> None:
+        """Settle causal Földiák anti-Hebbian E-I weights over raw Stage-1 features (0% SVD, 0% labels)."""
+        n = int(feats_raw.shape[0])
+        if n <= 1:
+            return
+        self.mu.copy_(feats_raw.mean(dim=0))
+        self.initialized = True
+        self.W_inh.zero_()
+        bs = max(2, min(int(batch_size), n))
+        for st in range(max(1, int(steps))):
+            if bs >= n:
+                fb = feats_raw
+            else:
+                s0 = (st * bs) % n
+                e0 = s0 + bs
+                fb = feats_raw[s0:e0] if e0 <= n else torch.cat([feats_raw[s0:], feats_raw[: e0 - n]], dim=0)
+            fc = fb - self.mu.unsqueeze(0)
+            y = fc - self.alpha * (fc @ self.W_inh)
+            cov_off = ((y.T @ y) / float(fb.shape[0])) * self.off_diag_mask
+            self.W_inh = (
+                torch.clamp(self.W_inh + self.eta * cov_off - self.decay * self.W_inh, -0.5, 0.5)
+                * self.off_diag_mask
+            )
 
 
 class PAULASpikingLayer:
@@ -1116,6 +1144,17 @@ class PAULASpikingLayer:
 
         w_min = 0.0 if clamp_nonneg else float(cfg.w_min)
         self.u_i_info = torch.clamp(self.u_i_info + dw, w_min, float(cfg.w_max))
+        if cfg.synaptic_scaling_homeo and cfg.homeostatic_r and self.learn_weights:
+            f_tgt = max(1e-3, float(cfg.f_target))
+            scale_n = torch.clamp(
+                1.0 + float(cfg.syn_scale_eta) * (f_tgt - self.F_avg) / f_tgt,
+                0.96,
+                1.04,
+            )
+            scale_c = scale_n.repeat_interleave(self.n_branches) if self.n_branches > 1 else scale_n
+            self.u_i_info = torch.clamp(self.u_i_info * scale_c.unsqueeze(0), w_min, float(cfg.w_max))
+            if self.W_rec is not None and self.rec_mask is not None:
+                self.W_rec = torch.clamp(self.W_rec * scale_n.unsqueeze(0), -2.0, 2.0) * self.rec_mask
         if cfg.ro_norm_homeostasis:
             col_norms = self.u_i_info.norm(dim=0, keepdim=True)
             trained_cols = col_norms > 1e-4
@@ -4328,6 +4367,9 @@ class SymbolicAssemblyPAULASubstrate:
         max_delay: int = 24,
         n_branches: int = 2,
         use_hdp_lpl: bool = False,
+        use_resonant_sens: bool = False,
+        use_ei_decorr: bool = False,
+        flat_sdr: bool = False,
         seed: int = 11,
         device: Optional[torch.device] = None,
     ):
@@ -4343,6 +4385,7 @@ class SymbolicAssemblyPAULASubstrate:
         self.eta_sym = float(eta_sym)
         self.eta_trans = float(eta_trans)
         self.use_hdp_lpl = bool(use_hdp_lpl)
+        self.flat_sdr = bool(flat_sdr)
         self.seed = int(seed)
         self.device = device if device is not None else torch.device("cpu")
         self.rng = np.random.default_rng(self.seed)
@@ -4371,6 +4414,8 @@ class SymbolicAssemblyPAULASubstrate:
                 sfa_enabled=True,
                 sfa_inc=0.25,
                 sfa_decay=0.90,
+                sfa_resonant=bool(use_resonant_sens),
+                sfa_res_a=0.35,
                 psi_width=0.70,
                 psi_spike_boost=1.0,
                 eligibility_traces=True,
@@ -4438,6 +4483,11 @@ class SymbolicAssemblyPAULASubstrate:
         r_ss = F.normalize(r_ss, dim=0, eps=1e-6) * float(np.sqrt(float(self.n_assemblies) / max(1, self.feat_sens_dim)))
         self.R_sym_sens = r_ss.to(self.device)
         self._sym_seeded: bool = False
+        self.sens_decorr: Optional[OnlineEIDecorrelator] = (
+            OnlineEIDecorrelator(self.feat_sens_dim, eta=0.15, alpha=1.0, decay=0.01, device=self.device)
+            if use_ei_decorr
+            else None
+        )
 
         # Stage 3: Dual-Slot Working Memory + Conjunctive Merge Pool + Transition Matrix
         g_mrg = torch.Generator(device="cpu").manual_seed(self.seed + 303)
@@ -4537,20 +4587,18 @@ class SymbolicAssemblyPAULASubstrate:
         return chunks
 
     @torch.no_grad()
-    def _extract_sens_feat_tensor(
+    def _extract_raw_sens_feat_tensor(
         self,
         X_chunk: torch.Tensor,
         *,
         training: bool = False,
-        update_mu: bool = False,
     ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]]]:
         xb = X_chunk.to(device=self.device, dtype=torch.float32)
         if self.crossmodal_hub is not None:
             zh_a, _, _ = self.crossmodal_hub._hub_from_single_or_both(xb, None)
             ca = torch.chunk(self.crossmodal_hub._hub_slow(zh_a), self.n_ro_windows, dim=1)
             va = torch.cat([c.mean(dim=1) for c in ca], dim=1)
-            va = va - va.mean(dim=1, keepdim=True)
-            return F.normalize(va, dim=1, eps=1e-6), None
+            return va - va.mean(dim=1, keepdim=True), None
 
         assert self.sens_layer is not None
         out = self.sens_layer.forward_sequence(
@@ -4568,6 +4616,22 @@ class SymbolicAssemblyPAULASubstrate:
                 feat_raw = F.pad(feat_raw, (0, pad))
             else:
                 feat_raw = feat_raw[:, : self.feat_sens_dim]
+        return feat_raw, out
+
+    @torch.no_grad()
+    def _extract_sens_feat_tensor(
+        self,
+        X_chunk: torch.Tensor,
+        *,
+        training: bool = False,
+        update_mu: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]]]:
+        feat_raw, out = self._extract_raw_sens_feat_tensor(X_chunk, training=training)
+        if self.crossmodal_hub is not None:
+            return F.normalize(feat_raw, dim=1, eps=1e-6), None
+        if self.sens_decorr is not None:
+            feat_dec = self.sens_decorr.transform(feat_raw, update=(training or update_mu))
+            return F.normalize(feat_dec, dim=1, eps=1e-6), out
         if self.use_hdp_lpl:
             if (training or update_mu) and feat_raw.shape[0] > 1:
                 b_mu = feat_raw.mean(dim=0)
@@ -4645,9 +4709,12 @@ class SymbolicAssemblyPAULASubstrate:
             return F.normalize(feats_n @ self.W_sym, dim=1, eps=1e-6)
         logits = (feats_n @ self.W_sym) - self.r_sym.unsqueeze(0)
         vals, idx = torch.topk(logits, k=self.k_asm, dim=1, largest=True)
-        w_top = torch.softmax(vals / max(1e-3, self.tau_asm), dim=1)
         S_asm = torch.zeros_like(logits)
-        S_asm.scatter_(1, idx, w_top)
+        if self.flat_sdr:
+            S_asm.scatter_(1, idx, 1.0)
+        else:
+            w_top = torch.softmax(vals / max(1e-3, self.tau_asm), dim=1)
+            S_asm.scatter_(1, idx, w_top)
         return F.normalize(S_asm, dim=1, eps=1e-6)
 
     @torch.no_grad()
@@ -4658,57 +4725,131 @@ class SymbolicAssemblyPAULASubstrate:
         epochs: int = 8,
         batch_size: int = 64,
         jitter: int = 2,
+        multiview_contrastive: bool = False,
+        freq_shift: int = 4,
+        chan_drop: float = 0.10,
+        neg_repel: float = 0.20,
         seed: Optional[int] = None,
     ) -> None:
         """Pure 0%-label Stage-2 Oja-Hebbian competitive cell-assembly formation with view invariance."""
         x_t = torch.from_numpy(np.asarray(X_words, dtype=np.float32))
         rng = np.random.default_rng(self.seed + 505 if seed is None else int(seed))
-        # Initialize assembly prototypes on real feature manifold so zero assemblies start dead
-        if self.use_hdp_lpl and len(x_t) > 1:
-            n_seed = min(256, len(x_t))
+        # Settle causal Földiák anti-Hebbian E-I lateral weights before seeding assembly prototypes
+        if self.sens_decorr is not None and len(x_t) > 1:
+            raw_parts = []
+            for i0 in range(0, len(x_t), batch_size):
+                fr, _ = self._extract_raw_sens_feat_tensor(x_t[i0 : i0 + batch_size], training=False)
+                raw_parts.append(fr)
+            raw_all = torch.cat(raw_parts, dim=0)
+            self.sens_decorr.fit_online_epochs(raw_all, steps=100, batch_size=max(batch_size, 256))
+        elif self.use_hdp_lpl and len(x_t) > 1:
+            n_seed = min(512 if multiview_contrastive else 256, len(x_t))
             for i0 in range(0, n_seed, batch_size):
                 self._extract_sens_feat_tensor(x_t[i0 : i0 + batch_size], training=False, update_mu=True)
         if not self._sym_seeded and len(x_t) >= self.n_assemblies:
             pick = rng.choice(len(x_t), size=self.n_assemblies, replace=False)
-            f_init, _ = self._extract_sens_feat_tensor(x_t[pick], training=False)
+            f_init, _ = self._extract_sens_feat_tensor(x_t[pick], training=False, update_mu=False)
             self.W_sym.copy_(f_init.T)
             self._sym_seeded = True
 
+        update_during_asm = self.sens_decorr is None
+
         n = len(x_t)
         target_freq = float(self.k_asm) / float(self.n_assemblies)
+        off_eye_asm = 1.0 - torch.eye(self.n_assemblies, dtype=torch.float32, device=self.device)
         for ep in range(epochs):
             lrs = 0.30 + 0.70 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, epochs))))
             perm = rng.permutation(n)
             for s0 in range(0, n, batch_size):
                 xb = x_t[perm[s0 : s0 + batch_size]].to(self.device)
-                Bv, Tv, _ = xb.shape
-                if jitter > 0 and Tv > 4:
-                    sh1 = torch.from_numpy(rng.integers(-jitter, jitter + 1, size=Bv)).to(self.device)
-                    sh2 = torch.from_numpy(rng.integers(-jitter, jitter + 1, size=Bv)).to(self.device)
+                Bv, Tv, Cv = xb.shape
+                if (jitter > 0 or (multiview_contrastive and freq_shift > 0)) and Tv > 4:
                     xv1 = torch.zeros_like(xb)
                     xv2 = torch.zeros_like(xb)
-                    for sv in range(-jitter, jitter + 1):
-                        for sh, xout in ((sh1, xv1), (sh2, xv2)):
-                            ms = sh == sv
-                            if not ms.any():
-                                continue
-                            if sv == 0:
-                                xout[ms] = xb[ms]
-                            elif 0 < sv < Tv:
-                                xout[ms, sv:, :] = xb[ms, : Tv - sv, :]
-                            elif sv < 0 and (-sv) < Tv:
-                                xout[ms, : Tv + sv, :] = xb[ms, -sv:, :]
-                    f1, _ = self._extract_sens_feat_tensor(xv1, training=False, update_mu=True)
+                    if jitter > 0:
+                        sh1 = torch.from_numpy(rng.integers(-jitter, jitter + 1, size=Bv)).to(self.device)
+                        sh2 = torch.from_numpy(rng.integers(-jitter, jitter + 1, size=Bv)).to(self.device)
+                        for sv in range(-jitter, jitter + 1):
+                            for sh, xout in ((sh1, xv1), (sh2, xv2)):
+                                ms = sh == sv
+                                if not ms.any():
+                                    continue
+                                if sv == 0:
+                                    xout[ms] = xb[ms]
+                                elif 0 < sv < Tv:
+                                    xout[ms, sv:, :] = xb[ms, : Tv - sv, :]
+                                elif sv < 0 and (-sv) < Tv:
+                                    xout[ms, : Tv + sv, :] = xb[ms, -sv:, :]
+                    else:
+                        xv1.copy_(xb)
+                        xv2.copy_(xb)
+                    if multiview_contrastive:
+                        if freq_shift > 0 and Cv > 2 * freq_shift:
+                            fs1 = torch.from_numpy(rng.integers(-freq_shift, freq_shift + 1, size=Bv)).to(self.device)
+                            fs2 = torch.from_numpy(rng.integers(-freq_shift, freq_shift + 1, size=Bv)).to(self.device)
+                            src1, src2 = xv1.clone(), xv2.clone()
+                            xv1.zero_()
+                            xv2.zero_()
+                            for cf in range(-freq_shift, freq_shift + 1):
+                                for fsh, src, dst in ((fs1, src1, xv1), (fs2, src2, xv2)):
+                                    mc = fsh == cf
+                                    if not mc.any():
+                                        continue
+                                    if cf == 0:
+                                        dst[mc] = src[mc]
+                                    elif cf > 0:
+                                        dst[mc, :, cf:] = src[mc, :, : Cv - cf]
+                                    else:
+                                        dst[mc, :, : Cv + cf] = src[mc, :, -cf:]
+                        if 0.0 < float(chan_drop) < 1.0:
+                            m1 = (torch.rand((Bv, 1, Cv), device=self.device) >= float(chan_drop)).to(torch.float32)
+                            m2 = (torch.rand((Bv, 1, Cv), device=self.device) >= float(chan_drop)).to(torch.float32)
+                            xv1 = xv1 * m1
+                            xv2 = xv2 * m2
+
+                    f1, _ = self._extract_sens_feat_tensor(xv1, training=False, update_mu=update_during_asm)
                     f2, _ = self._extract_sens_feat_tensor(xv2, training=False, update_mu=False)
-                    fc = F.normalize(0.5 * (f1 + f2), dim=1, eps=1e-6)
                 else:
-                    f1, _ = self._extract_sens_feat_tensor(xb, training=False, update_mu=True)
-                    fc = f1
-                logits = (fc @ self.W_sym) - self.r_sym.unsqueeze(0)
-                vals, idx = torch.topk(logits, k=self.k_asm, dim=1, largest=True)
-                w_top = torch.softmax(vals / max(1e-3, self.tau_asm), dim=1)
-                Y_win = torch.zeros_like(logits).scatter_(1, idx, w_top)
-                dW = self.eta_sym * lrs * ((fc.T @ Y_win) - self.W_sym * (Y_win * logits).sum(dim=0, keepdim=True)) / float(max(1, Bv))
+                    f1, _ = self._extract_sens_feat_tensor(xb, training=False, update_mu=update_during_asm)
+                    f2 = f1
+
+                if multiview_contrastive:
+                    logits1 = (f1 @ self.W_sym) - self.r_sym.unsqueeze(0)
+                    v1, i1 = torch.topk(logits1, k=self.k_asm, dim=1, largest=True)
+                    w1 = torch.softmax(v1 / max(1e-3, self.tau_asm), dim=1)
+                    Y1 = torch.zeros_like(logits1).scatter_(1, i1, w1)
+
+                    logits2 = (f2 @ self.W_sym) - self.r_sym.unsqueeze(0)
+                    v2, i2 = torch.topk(logits2, k=self.k_asm, dim=1, largest=True)
+                    w2 = torch.softmax(v2 / max(1e-3, self.tau_asm), dim=1)
+                    Y2 = torch.zeros_like(logits2).scatter_(1, i2, w2)
+
+                    Y_win = 0.5 * (Y1 + Y2)
+                    bv_f = float(max(1, Bv))
+                    pos_w = 0.5 * ((f1.T @ Y2) + (f2.T @ Y1)) / bv_f
+                    s1 = f1 @ self.W_sym
+                    s2 = f2 @ self.W_sym
+                    oja_w = self.W_sym * (
+                        0.5 * ((Y2 * s1).sum(dim=0, keepdim=True) + (Y1 * s2).sum(dim=0, keepdim=True)) / bv_f
+                    )
+                    y_bar = Y_win.mean(dim=0, keepdim=True)
+                    f_bar = 0.5 * (f1.mean(dim=0) + f2.mean(dim=0))
+                    g_off = torch.relu((self.W_sym.T @ self.W_sym) * off_eye_asm)
+                    proto_rep = (self.W_sym @ g_off) * y_bar
+                    neg_w = float(neg_repel) * (proto_rep + 0.5 * (f_bar.unsqueeze(1) * y_bar))
+                    dW = self.eta_sym * lrs * (pos_w - oja_w - neg_w)
+                else:
+                    fc = F.normalize(0.5 * (f1 + f2), dim=1, eps=1e-6)
+                    logits = (fc @ self.W_sym) - self.r_sym.unsqueeze(0)
+                    vals, idx = torch.topk(logits, k=self.k_asm, dim=1, largest=True)
+                    w_top = torch.softmax(vals / max(1e-3, self.tau_asm), dim=1)
+                    Y_win = torch.zeros_like(logits).scatter_(1, idx, w_top)
+                    dW = (
+                        self.eta_sym
+                        * lrs
+                        * ((fc.T @ Y_win) - self.W_sym * (Y_win * logits).sum(dim=0, keepdim=True))
+                        / float(max(1, Bv))
+                    )
                 self.W_sym = F.normalize(self.W_sym + dW, dim=0, eps=1e-6)
 
                 win_freq = (Y_win > 0).to(torch.float32).mean(dim=0)
@@ -5289,6 +5430,9 @@ class SpikingCognitivePAULACircuit:
         t_word: int = 14,
         k_pfc_pools: int = 2,
         pfc_pool_size: int = 12,
+        calibrated_spiking: bool = False,
+        nmda_noise_floor: float = 1.15,
+        rel_lat_inh: float = 0.28,
         seed: int = 11,
         device: Optional[torch.device] = None,
     ):
@@ -5298,6 +5442,9 @@ class SpikingCognitivePAULACircuit:
         self.t_word = max(8, int(t_word))
         self.k_pfc_pools = max(2, int(k_pfc_pools))
         self.pfc_pool_size = max(4, int(pfc_pool_size))
+        self.calibrated_spiking = bool(calibrated_spiking)
+        self.nmda_noise_floor = float(nmda_noise_floor)
+        self.rel_lat_inh = float(rel_lat_inh)
         self.seed = int(seed)
         self.device = device if device is not None else substrate.device
         self.spiking_rules: Dict[str, torch.Tensor] = {}
@@ -5337,7 +5484,10 @@ class SpikingCognitivePAULACircuit:
         for w in range(int(n_words)):
             t0 = w * self.t_word
             O_onset[:, t0] = 1.0
-            rate = torch.clamp(S_words[w] * 1.55, 0.0, 0.98)
+            if getattr(self.substrate, "flat_sdr", False):
+                rate = (S_words[w] > 1e-6).to(torch.float32) * 0.78
+            else:
+                rate = torch.clamp(S_words[w] * 1.55, 0.0, 0.98)
             acc = torch.zeros((N, self.n_assemblies), dtype=torch.float32, device=self.device)
             for dt in range(1, self.t_word - 1):
                 acc = acc + rate
@@ -5388,18 +5538,22 @@ class SpikingCognitivePAULACircuit:
         S_rel = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
         t_last_rel = torch.full((B, nr), -1e9, dtype=torch.float32, device=self.device)
         z_rel = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
+        d_ph = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
+        ph_acc_env = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
 
         S_acc_pos = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
         S_acc_neg = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
         t_last_pos = torch.full((B, nr), -1e9, dtype=torch.float32, device=self.device)
         t_last_neg = torch.full((B, nr), -1e9, dtype=torch.float32, device=self.device)
 
+        p_cap = 0.90 if self.calibrated_spiking else 1.5
         if active_pfc_rule is not None and w_pfc_to_rel is not None:
-            pred_base = torch.clamp(active_pfc_rule @ w_pfc_to_rel, 0.0, 1.5)
+            pred_base = torch.clamp(active_pfc_rule @ w_pfc_to_rel, 0.0, p_cap)
         elif w_pfc_to_rel is not None:
-            pred_base = torch.clamp(w_pfc_to_rel.view(1, nr), 0.0, 1.5)
+            pred_base = torch.clamp(w_pfc_to_rel.view(1, nr), 0.0, p_cap)
         else:
             pred_base = torch.zeros((1, nr), dtype=torch.float32, device=self.device)
+        scale_d = (8.0 / float(max(4, self.substrate.k_asm))) if getattr(self.substrate, "flat_sdr", False) else 1.0
 
         O_wm_hist = torch.zeros((B, T_tot, K, A), dtype=torch.float32, device=self.device)
         O_D_hist = torch.zeros((B, T_tot, K, A), dtype=torch.float32, device=self.device)
@@ -5457,7 +5611,12 @@ class SpikingCognitivePAULACircuit:
             O_wm_hist[:, t] = O_wm
 
             # --- Two-Compartment Dendritic NMDA Coincidence ---
-            V_prox = 0.72 * V_prox + 0.28 * 1.65 * sym_t.unsqueeze(1)
+            if self.calibrated_spiking:
+                # Word-onset IPSP prevents residual prior-word proximal depolarization from self-coinciding
+                on_3d = on_t.unsqueeze(-1)
+                V_prox = 0.72 * (1.0 - 0.95 * on_3d) * V_prox + 0.28 * 1.65 * sym_t.unsqueeze(1)
+            else:
+                V_prox = 0.72 * V_prox + 0.28 * 1.65 * sym_t.unsqueeze(1)
             V_dist = 0.80 * V_dist + 0.20 * 2.50 * O_wm
             non_write = torch.clamp(1.0 - 2.5 * z_slot, min=0.0)
             if no_coinc:
@@ -5466,7 +5625,10 @@ class SpikingCognitivePAULACircuit:
                 sig_p = torch.sigmoid(14.0 * (V_prox - 0.20))
                 sig_d = torch.sigmoid(14.0 * (V_dist - 0.14))
                 I_nmda = 2.2 * sig_p * sig_d * non_write
-            S_D = torch.clamp(S_D + 0.40 * (-S_D + I_nmda - 0.24), min=0.0, max=5.0)
+            if self.calibrated_spiking:
+                S_D = torch.clamp(S_D * (1.0 - 0.95 * on_t.unsqueeze(-1)) + 0.40 * (-S_D + I_nmda - 0.24), min=0.0, max=5.0)
+            else:
+                S_D = torch.clamp(S_D + 0.40 * (-S_D + I_nmda - 0.24), min=0.0, max=5.0)
             fired_D = (S_D >= 0.50) & ((tf - t_last_D) >= 2.0)
             O_D = fired_D.to(torch.float32)
             S_D = torch.where(fired_D, torch.zeros_like(S_D), S_D)
@@ -5476,26 +5638,61 @@ class SpikingCognitivePAULACircuit:
             # --- Spiking R_pool ---
             ph_gate = z_ph[:, ph_idx]
             d_sum = O_D.sum(dim=2)[:, sl_idx]
-            I_rel = 0.55 * ph_gate * d_sum
-            S_rel = torch.clamp(S_rel + 0.38 * (-S_rel + I_rel), min=0.0, max=5.0)
-            fired_rel = (S_rel >= 0.48) & ((tf - t_last_rel) >= 2.0)
-            O_rel = fired_rel.to(torch.float32)
-            S_rel = torch.where(fired_rel, torch.zeros_like(S_rel), S_rel)
-            t_last_rel = torch.where(fired_rel, torch.full_like(t_last_rel, tf), t_last_rel)
-            z_rel = 0.80 * z_rel + 0.20 * (2.0 * O_rel)
+            if self.calibrated_spiking:
+                d_eff = torch.relu(d_sum - float(self.nmda_noise_floor)) * scale_d
+                i_raw = 1.60 * ph_gate * d_eff
+                i_lat = float(self.rel_lat_inh) * (i_raw.sum(dim=1, keepdim=True) - i_raw)
+                I_rel = torch.clamp(i_raw - i_lat, min=0.0)
+                S_rel = torch.clamp(S_rel * (1.0 - 0.90 * on_t) + 0.28 * (-S_rel + I_rel - 0.12), min=0.0, max=5.0)
+                fired_rel = (S_rel >= 0.50) & ((tf - t_last_rel) >= 2.0)
+                O_rel = fired_rel.to(torch.float32)
+                S_rel = torch.where(fired_rel, torch.zeros_like(S_rel), S_rel)
+                t_last_rel = torch.where(fired_rel, torch.full_like(t_last_rel, tf), t_last_rel)
+                # Fast-saturating plateau trace normalizes match strength across unseen tokens
+                z_rel = torch.clamp(0.94 * (1.0 - 0.90 * on_t) * z_rel + 0.85 * O_rel, 0.0, 0.85)
+                d_ph = 0.76 * (1.0 - 0.90 * on_t) * d_ph + 0.24 * ph_gate
+                ph_acc_env = torch.clamp(0.75 * (1.0 - 0.90 * on_t) * ph_acc_env + 0.85 * torch.relu(d_ph - 0.34), 0.0, 1.0)
+            else:
+                I_rel = 0.55 * ph_gate * d_sum
+                S_rel = torch.clamp(S_rel + 0.38 * (-S_rel + I_rel), min=0.0, max=5.0)
+                fired_rel = (S_rel >= 0.48) & ((tf - t_last_rel) >= 2.0)
+                O_rel = fired_rel.to(torch.float32)
+                S_rel = torch.where(fired_rel, torch.zeros_like(S_rel), S_rel)
+                t_last_rel = torch.where(fired_rel, torch.full_like(t_last_rel, tf), t_last_rel)
+                z_rel = 0.80 * z_rel + 0.20 * (2.0 * O_rel)
+                ph_acc_env = 0.80 * ph_acc_env + 0.20 * (1.25 * ph_gate)
             O_rel_hist[:, t] = O_rel
 
             # --- Spiking ACC Error Neurons (positive surprise + negative omission) ---
             if lesion_mode == "no_rel":
                 I_pos = torch.zeros_like(z_rel)
                 I_neg = torch.zeros_like(z_rel)
+            elif self.calibrated_spiking:
+                pred_dyn = pred_base * ph_acc_env
+                err = z_rel - pred_dyn
+                I_pos = 3.2 * ph_acc_env * torch.relu(err - 0.06)
+                I_neg = 3.2 * ph_acc_env * torch.relu(-err - 0.06)
             else:
                 I_pos = 1.8 * ph_gate * torch.relu(z_rel - pred_base)
                 I_neg = 1.8 * ph_gate * torch.relu(pred_base - z_rel)
-            S_acc_pos = torch.clamp(S_acc_pos + 0.40 * (-S_acc_pos + I_pos - 0.08), min=0.0, max=5.0)
-            S_acc_neg = torch.clamp(S_acc_neg + 0.40 * (-S_acc_neg + I_neg - 0.08), min=0.0, max=5.0)
-            f_pos = (S_acc_pos >= 0.30) & ((tf - t_last_pos) >= 2.0)
-            f_neg = (S_acc_neg >= 0.30) & ((tf - t_last_neg) >= 2.0)
+            if self.calibrated_spiking:
+                S_acc_pos = torch.clamp(
+                    S_acc_pos * (1.0 - 0.90 * on_t) + 0.30 * (-S_acc_pos + I_pos - 0.90 * I_neg - 0.04),
+                    min=0.0,
+                    max=5.0,
+                )
+                S_acc_neg = torch.clamp(
+                    S_acc_neg * (1.0 - 0.90 * on_t) + 0.30 * (-S_acc_neg + I_neg - 0.90 * I_pos - 0.04),
+                    min=0.0,
+                    max=5.0,
+                )
+                f_pos = (S_acc_pos >= 0.32) & ((tf - t_last_pos) >= 2.0)
+                f_neg = (S_acc_neg >= 0.32) & ((tf - t_last_neg) >= 2.0)
+            else:
+                S_acc_pos = torch.clamp(S_acc_pos + 0.40 * (-S_acc_pos + I_pos - 0.08), min=0.0, max=5.0)
+                S_acc_neg = torch.clamp(S_acc_neg + 0.40 * (-S_acc_neg + I_neg - 0.08), min=0.0, max=5.0)
+                f_pos = (S_acc_pos >= 0.30) & ((tf - t_last_pos) >= 2.0)
+                f_neg = (S_acc_neg >= 0.30) & ((tf - t_last_neg) >= 2.0)
             O_pos = f_pos.to(torch.float32)
             O_neg = f_neg.to(torch.float32)
             S_acc_pos = torch.where(f_pos, torch.zeros_like(S_acc_pos), S_acc_pos)
@@ -5534,9 +5731,16 @@ class SpikingCognitivePAULACircuit:
         O_sym, O_on = self.encode_continuous_spike_stream(
             X_seq, int(n_words), boundary_mode=boundary_mode, batch_size=batch_size
         )
-        w_rule = torch.full((1, nr), 0.10, dtype=torch.float32, device=self.device)
+        w_rule = torch.full(
+            (1, nr),
+            0.0 if self.calibrated_spiking else 0.10,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        n_ep = max(24, int(epochs)) if self.calibrated_spiking else max(1, int(epochs))
+        eta_r = 2.80 if (self.calibrated_spiking and abs(float(eta_rule) - 0.90) < 1e-6) else float(eta_rule)
         N = int(O_sym.shape[0])
-        for _ in range(max(1, int(epochs))):
+        for _ in range(n_ep):
             for s0 in range(0, N, max(1, int(batch_size))):
                 out = self.run_spiking_trial(
                     O_sym[s0 : s0 + batch_size],
@@ -5544,8 +5748,14 @@ class SpikingCognitivePAULACircuit:
                     n_rel=nr,
                     w_pfc_to_rel=w_rule,
                 )
-                e_vec = (out["O_acc_pos"].mean(dim=(0, 1)) - out["O_acc_neg"].mean(dim=(0, 1))).view(1, nr)
-                w_rule = torch.clamp(w_rule + float(eta_rule) * e_vec, 0.0, 1.2)
+                if self.calibrated_spiking:
+                    e_net = (out["O_acc_pos"].mean(dim=(0, 1)) - 0.45 * out["O_acc_neg"].mean(dim=(0, 1))).view(1, nr)
+                    comp = 0.85 * e_net.mean(dim=1, keepdim=True) + 0.03 * w_rule.mean(dim=1, keepdim=True)
+                    bistab = 1.6 * w_rule * (w_rule - 0.20) * (0.80 - w_rule)
+                    w_rule = torch.clamp(w_rule + eta_r * (e_net - comp) + bistab, 0.0, 0.85)
+                else:
+                    e_vec = (out["O_acc_pos"].mean(dim=(0, 1)) - out["O_acc_neg"].mean(dim=(0, 1))).view(1, nr)
+                    w_rule = torch.clamp(w_rule + eta_r * e_vec, 0.0, 1.2)
         self.spiking_rules[rule_name] = w_rule.detach().clone()
         return {"w_mean": float(w_rule.mean().item()), "w_max": float(w_rule.max().item())}
 
@@ -5658,7 +5868,12 @@ class SpikingCognitivePAULACircuit:
         pfc_rate[0] = 1.0
 
         # Learned top-down expectation matrix [K_p, 3]
-        W_pfc_to_rel = torch.full((K_p, 3), 0.10, dtype=torch.float32, device=self.device)
+        W_pfc_to_rel = torch.full(
+            (K_p, 3),
+            0.05 if self.calibrated_spiking else 0.10,
+            dtype=torch.float32,
+            device=self.device,
+        )
         m_stress = 0.0
 
         auroc_curve: List[float] = []
@@ -5686,7 +5901,7 @@ class SpikingCognitivePAULACircuit:
             res_t = self.run_spiking_trial(
                 O_st[t : t + 1], on_st[t : t + 1], n_rel=3, active_pfc_rule=act_rule, w_pfc_to_rel=W_pfc_to_rel
             )
-            acc_mag = float(res_t["acc_spike_total"].mean().item()) / 12.0
+            acc_mag = float(res_t["acc_spike_total"].mean().item()) / (6.0 if self.calibrated_spiking else 12.0)
             err_curve.append(acc_mag)
             if lesion_mode == "no_acc_m_stress":
                 m_stress = 0.0
@@ -5722,8 +5937,13 @@ class SpikingCognitivePAULACircuit:
             # 4. Continuous three-factor spiking ACC -> PFC weight update (smooth NM gain, ZERO if-branches)
             nm = 1.0 + 4.5 * m_stress
             err_dir = (res_t["O_acc_pos"].mean(dim=(0, 1)) - res_t["O_acc_neg"].mean(dim=(0, 1))).unsqueeze(0)
-            dw = 0.08 * nm * (pfc_rate.unsqueeze(1) @ err_dir)
-            W_pfc_to_rel = torch.clamp(W_pfc_to_rel + dw, 0.0, 1.2)
+            if self.calibrated_spiking:
+                err_c = err_dir - 0.35 * err_dir.mean(dim=1, keepdim=True)
+                dw = 0.38 * nm * (pfc_rate.unsqueeze(1) @ err_c)
+                W_pfc_to_rel = torch.clamp(W_pfc_to_rel + dw, 0.0, 0.85)
+            else:
+                dw = 0.08 * nm * (pfc_rate.unsqueeze(1) @ err_dir)
+                W_pfc_to_rel = torch.clamp(W_pfc_to_rel + dw, 0.0, 1.2)
 
         block_aurocs: List[float] = []
         switch_ttc: List[int] = []

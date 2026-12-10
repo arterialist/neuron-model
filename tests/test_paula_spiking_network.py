@@ -1845,6 +1845,239 @@ def test_spiking_pfc_m_stress_rule_switching_no_if_branch():
     assert res_intact["mean_m_stress"] > 0.02 and res_lesion["mean_m_stress"] == 0.0
 
 
+def test_calibrated_spiking_stage3_noisy_assemblies_no_abcd_inversion():
+    """Verify calibrated_spiking=True resolves ABCD inversion on ~60% noisy assemblies with real {0,1} spikes."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
+
+    T1, C = 16, 16
+    pats = []
+    # Base patterns sharing 1 distract/overlap channel to stress-test cross-token false coincidence (~60% purity)
+    for k in range(6):
+        p = np.zeros((T1, C), dtype=np.float32)
+        p[2:7, (2 * k) % C] = 1.0
+        p[7:12, (2 * k + 1) % C] = 1.0
+        p[4:10, 14 + (k % 2)] = 0.75  # shared speaker-style distractor band
+        pats.append(p)
+    rng = np.random.default_rng(181)
+    X_words, y_words = [], []
+    for i in range(96):
+        c_id = i % 6
+        x = pats[c_id] + (rng.random((T1, C)) < 0.08).astype(np.float32) * 0.6
+        X_words.append(x.astype(np.float32))
+        y_words.append(c_id)
+    X_words_np = np.stack(X_words, axis=0)
+
+    def _noisy(d_id: int) -> np.ndarray:
+        return (pats[d_id] + (rng.random((T1, C)) < 0.12).astype(np.float32) * 0.7).astype(np.float32)
+
+    tr_abba, te_abba, te_abab, te_abcd = [], [], [], []
+    for i in range(48):
+        a = i % 4
+        b = (a + 1 + int(rng.integers(0, 3))) % 4
+        tr_abba.append(np.concatenate([_noisy(a), _noisy(b), _noisy(b), _noisy(a)], axis=0))
+    for i in range(28):
+        a = 4 if (i % 2 == 0) else 5
+        b = 5 if a == 4 else 4
+        c = 0 if a == 4 else 1
+        d = 2 if a == 4 else 3
+        te_abba.append(np.concatenate([_noisy(a), _noisy(b), _noisy(b), _noisy(a)], axis=0))
+        te_abab.append(np.concatenate([_noisy(a), _noisy(b), _noisy(a), _noisy(b)], axis=0))
+        te_abcd.append(np.concatenate([_noisy(a), _noisy(b), _noisy(c), _noisy(d)], axis=0))
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C, h_sens=32, n_assemblies=24, k_asm=4, n_ro_windows=2, merge_dim=64, max_delay=6, n_branches=1, use_hdp_lpl=True, seed=181
+    )
+    sub.train_sensory_unsupervised(X_words_np, epochs=5, batch_size=16)
+    sub.train_assemblies_unsupervised(X_words_np, epochs=10, batch_size=16, jitter=1, seed=181)
+
+    circ = SpikingCognitivePAULACircuit(
+        sub, n_wm_slots=3, t_word=14, calibrated_spiking=True, nmda_noise_floor=1.15, rel_lat_inh=0.28, seed=181
+    )
+    O_sym, O_on = circ.encode_continuous_spike_stream(np.stack(te_abba[:4]), n_words=4)
+    tr = circ.run_spiking_trial(O_sym, O_on, n_rel=6)
+    for k_name in ("O_wm", "O_D", "O_rel", "O_acc_pos", "O_acc_neg"):
+        tens = tr[k_name]
+        assert torch.all((tens == 0.0) | (tens == 1.0)), f"{k_name} must remain strictly binary {{0, 1}}"
+
+    circ.train_spiking_rule_unsupervised(np.stack(tr_abba), n_words=4, rule_name="abba")
+    r_abab = circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba")
+    r_abcd = circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abcd), n_words=4, rule_name="abba")
+    assert r_abab["auroc"] > 0.85, f"Expected calibrated ABBA vs ABAB > 0.85, got {r_abab['auroc']:.3f}"
+    assert r_abcd["auroc"] > 0.85, f"Expected calibrated ABBA vs ABCD > 0.85 (no inversion), got {r_abcd['auroc']:.3f}"
+
+    assert circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba", lesion_mode="no_wm")["auroc"] == 0.50
+    assert circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba", lesion_mode="no_nmda_coinc")["auroc"] == 0.50
+    r_s0 = circ.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba", lesion_mode="no_wm_slot0")
+    assert r_s0["r03_gram"] == 0.0 and r_s0["r02_odd"] == 0.0
+
+    # Cue-free switching check
+    stream, p_aba, p_abb = [], [], []
+    bl = 30
+    for rule in ("aba", "abb", "aba"):
+        for _ in range(bl):
+            a, b = rng.choice(6, size=2, replace=False)
+            seq = [_noisy(a), _noisy(b), _noisy(a)] if rule == "aba" else [_noisy(a), _noisy(b), _noisy(b)]
+            stream.append(np.concatenate(seq, axis=0))
+    for _ in range(18):
+        a, b = rng.choice(6, size=2, replace=False)
+        p_aba.append(np.concatenate([_noisy(a), _noisy(b), _noisy(a)], axis=0))
+        p_abb.append(np.concatenate([_noisy(a), _noisy(b), _noisy(b)], axis=0))
+    res_in = circ.run_spiking_rule_switching_stream(np.stack(stream), np.stack(p_aba), np.stack(p_abb), ("aba", "abb", "aba"), bl)
+    res_les = circ.run_spiking_rule_switching_stream(
+        np.stack(stream), np.stack(p_aba), np.stack(p_abb), ("aba", "abb", "aba"), bl, lesion_mode="no_acc_m_stress"
+    )
+    assert res_in["block_aurocs"][1] > 0.80 and res_in["mean_post_switch_auroc"] > res_les["mean_post_switch_auroc"]
+
+    # Also verify Földiák E-I decorrelation + flat_sdr=True emits strict {0,1} spikes and resolves ABCD inversion
+    sub_sdr = SymbolicAssemblyPAULASubstrate(
+        C,
+        h_sens=32,
+        n_assemblies=48,
+        k_asm=8,
+        n_ro_windows=2,
+        merge_dim=64,
+        max_delay=6,
+        n_branches=1,
+        use_hdp_lpl=True,
+        use_ei_decorr=True,
+        flat_sdr=True,
+        seed=181,
+    )
+    sub_sdr.train_sensory_unsupervised(X_words_np, epochs=5, batch_size=16)
+    sub_sdr.train_assemblies_unsupervised(X_words_np, epochs=10, batch_size=16, jitter=1, seed=181)
+    circ_sdr = SpikingCognitivePAULACircuit(
+        sub_sdr, n_wm_slots=3, t_word=14, calibrated_spiking=True, nmda_noise_floor=1.2, rel_lat_inh=0.28, seed=181
+    )
+    O_sym_s, O_on_s = circ_sdr.encode_continuous_spike_stream(np.stack(te_abba[:4]), n_words=4)
+    tr_s = circ_sdr.run_spiking_trial(O_sym_s, O_on_s, n_rel=6)
+    for k_name in ("O_wm", "O_D", "O_rel", "O_acc_pos", "O_acc_neg"):
+        tens = tr_s[k_name]
+        assert torch.all((tens == 0.0) | (tens == 1.0)), f"SDR {k_name} must remain strictly binary {{0, 1}}"
+    circ_sdr.train_spiking_rule_unsupervised(np.stack(tr_abba), n_words=4, rule_name="abba")
+    r_sdr_abab = circ_sdr.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abab), n_words=4, rule_name="abba")
+    r_sdr_abcd = circ_sdr.evaluate_spiking_rule_mmn(np.stack(te_abba), np.stack(te_abcd), n_words=4, rule_name="abba")
+    assert r_sdr_abab["auroc"] > 0.85, f"Expected Földiák E-I SDR ABBA vs ABAB > 0.85, got {r_sdr_abab['auroc']:.3f}"
+    assert r_sdr_abcd["auroc"] > 0.85, f"Expected Földiák E-I SDR ABBA vs ABCD > 0.85, got {r_sdr_abcd['auroc']:.3f}"
+
+
+def test_multiview_eidecorr_unsupervised_assemblies_zero_labels():
+    """Verify multi-view E-I decorrelated unsupervised assembly learning achieves >75% purity across pitch/time shifts."""
+    pytest.importorskip("torch")
+    from frontier_lab.exp10c_symbolic_assembly_grammar import _diagnostic_assembly_purity
+    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+
+    rng = np.random.default_rng(182)
+    T1, C, K = 18, 24, 6
+    X_list, y_list = [], []
+    for i in range(144):
+        cls = i % K
+        pitch_sh = int(rng.integers(-2, 3))
+        t_sh = int(rng.integers(-1, 2))
+        x = (rng.random((T1, C)) < 0.03).astype(np.float32) * 0.3
+        c0 = int(np.clip(2 + cls * 3 + pitch_sh, 0, C - 2))
+        t0 = int(np.clip(3 + t_sh, 0, T1 - 8))
+        x[t0 : t0 + 4, c0 : c0 + 2] = 1.0
+        c1 = int(np.clip(c0 + 2, 0, C - 2))
+        x[t0 + 4 : t0 + 8, c1 : c1 + 2] = 1.0
+        X_list.append(x)
+        y_list.append(cls)
+    X_np = np.stack(X_list, axis=0)
+    y_np = np.asarray(y_list, dtype=np.int64)
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C,
+        h_sens=48,
+        n_assemblies=24,
+        k_asm=4,
+        n_ro_windows=2,
+        max_delay=6,
+        n_branches=2,
+        use_hdp_lpl=True,
+        use_resonant_sens=True,
+        use_ei_decorr=True,
+        seed=182,
+    )
+    sub.train_sensory_unsupervised(X_np, epochs=5, batch_size=24)
+    sub.train_assemblies_unsupervised(
+        X_np,
+        epochs=14,
+        batch_size=24,
+        jitter=2,
+        multiview_contrastive=True,
+        freq_shift=2,
+        chan_drop=0.08,
+        neg_repel=0.20,
+        seed=182,
+    )
+    pur = _diagnostic_assembly_purity(sub, X_np, y_np)
+    S_w = sub.encode_sequence_assemblies(X_np, n_words=1, batch_size=24)[0]
+    active_asm = int((S_w.argmax(dim=1).bincount(minlength=sub.n_assemblies) > 0).sum().item())
+    assert pur > 75.0, f"Expected multi-view EI-decorr 0%-label purity > 75%, got {pur:.2f}%"
+    assert active_asm >= 6, f"Expected >= 6 distinct active assemblies, got {active_asm}"
+
+
+def test_local_synaptic_scaling_homeostasis_anchors_rate():
+    """Verify synaptic_scaling_homeo keeps hidden firing rate anchored near f_target under kp_rms_matched."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    rng = np.random.default_rng(183)
+    T, C, K = 30, 16, 4
+    X_list, y_list = [], []
+    for i in range(48):
+        cls = i % K
+        x = (rng.random((T, C)) < 0.08).astype(np.float32) * 0.5
+        x[4:10, cls * 4 : cls * 4 + 2] = 1.2
+        x[15:21, cls * 4 + 2 : cls * 4 + 4] = 1.2
+        X_list.append(x)
+        y_list.append(cls)
+    xt = torch.from_numpy(np.stack(X_list, axis=0))
+    yt = torch.from_numpy(np.asarray(y_list, dtype=np.int64))
+
+    cfg = PAULASpikingConfig(
+        lambda_param=8.0,
+        r_base=0.35,
+        b_base=0.80,
+        c=3,
+        max_delay=8,
+        homeostatic_r=True,
+        f_target=0.085,
+        k_homeo=2.5,
+        synaptic_scaling_homeo=True,
+        syn_scale_eta=0.04,
+        ei_shunting=True,
+        eligibility_traces=True,
+        retrograde_credit="kolen_pollack_retro",
+        kp_rms_matched=True,
+        local_rms_norm=True,
+        n_ro_windows=4,
+        n_branches=2,
+        dendritic_nonlin="bipolar_nmda",
+        eta_post=0.02,
+        eta_ro=0.03,
+        eta_delay=0.04,
+    )
+    net = PAULASpikingNetwork(C, [32], K, cfg=cfg, learn_hidden=True, hid_init_scale=4.0, seed=183)
+    sp_hist = []
+    for _ in range(35):
+        st = net.train_step_online(xt, yt)
+        sp_hist.append(st["spikes"])
+    assert torch.isfinite(net.hidden_layers[0].u_i_info).all()
+    assert torch.isfinite(net.readout_layer.u_i_retro).all()
+    assert sp_hist[-1] < 6.0, f"Expected anchored hidden spikes < 6.0, got {sp_hist[-1]:.2f}"
+    kp_cos = float(
+        F.cosine_similarity(
+            net.readout_layer.u_i_info.reshape(-1),
+            net.readout_layer.u_i_retro.reshape(-1),
+            dim=0,
+        ).item()
+    )
+    assert kp_cos > 0.85, f"Expected kp_cos > 0.85 with synaptic_scaling_homeo, got {kp_cos:.3f}"
+
+
+
 
 
 
