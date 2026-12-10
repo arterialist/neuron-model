@@ -2203,6 +2203,184 @@ def test_spiking_hippocampal_paula_disjoint_bridge_stitching():
     assert after_geom > 80.0, f"Expected post-bridge SWR Geometric > 80%, got {after_geom:.1f}%"
 
 
+def test_spiking_hippocampal_paula_2d_tree_desirability_routing():
+    """Verify reverse VTE desirability relaxation solves 2D Depth-3 tree reachability and bifurcation routing."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+
+    A, k_asm, N_items = 56, 6, 7
+    rng = np.random.default_rng(193)
+    S_te, by_item = _make_synthetic_sdr_vocab(rng, n_items=N_items, A=A, k_asm=k_asm, n_per_item=36)
+
+    sub = SymbolicAssemblyPAULASubstrate(16, h_sens=16, n_assemblies=A, k_asm=k_asm, flat_sdr=True, seed=193)
+    hp = SpikingHippocampalPAULAGraph(sub, seed=193)
+    tree_edges = [(0, 1), (0, 2), (1, 3), (1, 4), (2, 5), (2, 6)]
+    hp.train_adjacent_pairs_online(
+        [S_te[by_item[u]] for u, _ in tree_edges],
+        [S_te[by_item[v]] for _, v in tree_edges],
+        epochs=55,
+        n_per_pair=32,
+        peer_cleanup=False,
+        train_reverse=True,
+        seed=193,
+    )
+
+    refs = []
+    for d in range(N_items):
+        r = S_te[by_item[d]].mean(dim=0)
+        refs.append(r / (r.norm() + 1e-8))
+
+    reach = {(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (1, 3), (1, 4), (2, 5), (2, 6)}
+    pos_sc, neg_sc = [], []
+    for u in range(N_items):
+        for v in range(N_items):
+            if u == v:
+                continue
+            su = S_te[rng.choice(by_item[u], size=20, replace=True)]
+            sv = S_te[rng.choice(by_item[v], size=20, replace=True)]
+            rel = hp.relax_backward_desirability(sv, n_sweeps=2, n_hops=3, seed=193)
+            assert torch.all((rel["O_rev"] == 0.0) | (rel["O_rev"] == 1.0)), "O_rev must stay binary {0, 1}"
+            sc = (su * rel["Z_des"]).sum(dim=1).cpu().numpy()
+            if (u, v) in reach:
+                pos_sc.append(sc)
+            else:
+                neg_sc.append(sc)
+    auroc = SymbolicAssemblyPAULASubstrate._binary_auroc(np.concatenate(pos_sc), np.concatenate(neg_sc))
+    assert auroc > 0.92, f"Expected 2D Tree reachability AUROC > 0.92, got {auroc:.3f}"
+
+    def _eval_routing(no_rev: bool = False):
+        h1_accs, lf_accs = [], []
+        for leaf, mid in [(3, 1), (4, 1), (5, 2), (6, 2)]:
+            su = S_te[rng.choice(by_item[0], size=28, replace=True)]
+            sv = S_te[rng.choice(by_item[leaf], size=28, replace=True)]
+            rel = hp.relax_backward_desirability(
+                sv,
+                n_sweeps=2,
+                n_hops=3,
+                lesion_mode=("no_bwd_desirability" if no_rev else None),
+                seed=193,
+            )
+            pl = hp.plan_goal_directed_rollout(su, sv, rel["Z_des"], max_hops=3, seed=193)
+            assert torch.all((pl["O_plan"] == 0.0) | (pl["O_plan"] == 1.0)), "O_plan must stay binary {0, 1}"
+            s1 = (pl["O_plan"][:, 0] * refs[1]).sum(dim=1)
+            s2 = (pl["O_plan"][:, 0] * refs[2]).sum(dim=1)
+            win = (s1 > s2) if mid == 1 else (s2 > s1)
+            h1_accs.append(float((win.to(torch.float32) + 0.5 * (s1 == s2).to(torch.float32)).mean().item()) * 100.0)
+            lf_accs.append(float((pl["hit_hop"] <= 2.0).to(torch.float32).mean().item()) * 100.0)
+        return float(np.mean(h1_accs)), float(np.mean(lf_accs))
+
+    h1_int, lf_int = _eval_routing(no_rev=False)
+    h1_nr, _ = _eval_routing(no_rev=True)
+    assert h1_int > 90.0, f"Expected 2D Tree hop1_route > 90%, got {h1_int:.1f}%"
+    assert lf_int > 85.0, f"Expected 2D Tree leaf_arrive > 85%, got {lf_int:.1f}%"
+    assert h1_nr < 65.0, f"Expected no_bwd_desirability lesion hop1_route < 65%, got {h1_nr:.1f}%"
+
+
+def test_spiking_hippocampal_paula_shortest_path_and_tolman_detour():
+    """Verify optimal shortest-path routing, Tolman zero-shot detouring, and causal lesions across symmetric orientations."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+
+    A, k_asm, N_items = 48, 6, 6
+    rng = np.random.default_rng(194)
+    S_te, by_item = _make_synthetic_sdr_vocab(rng, n_items=N_items, A=A, k_asm=k_asm, n_per_item=36)
+
+    sub = SymbolicAssemblyPAULASubstrate(16, h_sens=16, n_assemblies=A, k_asm=k_asm, flat_sdr=True, seed=194)
+
+    refs = []
+    for d in range(N_items):
+        r = S_te[by_item[d]].mean(dim=0)
+        refs.append(r / (r.norm() + 1e-8))
+
+    metrics: dict[str, list[float]] = {
+        "open_ps": [],
+        "open_arr": [],
+        "open_h": [],
+        "blks_pl": [],
+        "blks_arr": [],
+        "blks_h": [],
+        "blkl_ps": [],
+        "blkb_arr": [],
+        "norev_ps": [],
+        "nonmda_ps": [],
+        "nofwd_arr": [],
+        "noobs_pl": [],
+    }
+
+    for oi, (short_n, (b0, b1, b2)) in enumerate([(1, (2, 3, 4)), (2, (1, 3, 4))]):
+        hp = SpikingHippocampalPAULAGraph(sub, seed=194 + oi)
+        edges = [(0, short_n), (short_n, 5), (0, b0), (b0, b1), (b1, b2), (b2, 5)]
+        hp.train_adjacent_pairs_online(
+            [S_te[by_item[u]] for u, _ in edges],
+            [S_te[by_item[v]] for _, v in edges],
+            epochs=55,
+            n_per_pair=32,
+            peer_cleanup=False,
+            train_reverse=True,
+            seed=194 + oi,
+        )
+
+        def _eval_diam(block=(), rev_lesion=None, plan_lesion=None):
+            su = S_te[rng.choice(by_item[0], size=36, replace=True)]
+            sg = S_te[rng.choice(by_item[5], size=36, replace=True)]
+            ov = [S_te[rng.choice(by_item[b], size=36, replace=True)] for b in block]
+            rel = hp.relax_backward_desirability(
+                sg, obs_list=ov, n_sweeps=3, n_hops=5, lesion_mode=rev_lesion, seed=194 + oi
+            )
+            pl = hp.plan_goal_directed_rollout(
+                su, sg, rel["Z_des"], obs_list=ov, max_hops=5, lesion_mode=plan_lesion, seed=194 + oi
+            )
+            assert torch.all((rel["O_rev"] == 0.0) | (rel["O_rev"] == 1.0)), "O_rev must stay binary {0, 1}"
+            assert torch.all((pl["O_plan"] == 0.0) | (pl["O_plan"] == 1.0)), "O_plan must stay binary {0, 1}"
+            sS = (pl["O_plan"][:, 0] * refs[short_n]).sum(dim=1)
+            sL = (pl["O_plan"][:, 0] * refs[b0]).sum(dim=1)
+            pS = float(((sS > sL).to(torch.float32) + 0.5 * (sS == sL).to(torch.float32)).mean().item()) * 100.0
+            arr = float((pl["hit_hop"] <= 5.0).to(torch.float32).mean().item()) * 100.0
+            vh = pl["hit_hop"][pl["hit_hop"] <= 5.0]
+            mh = float(vh.mean().item()) if len(vh) > 0 else 6.0
+            return pS, 100.0 - pS, arr, mh
+
+        op = _eval_diam()
+        bs = _eval_diam(block=(short_n,))
+        bl = _eval_diam(block=(b0,))
+        bb = _eval_diam(block=(short_n, b0))
+        nr = _eval_diam(rev_lesion="no_bwd_desirability")
+        nn = _eval_diam(plan_lesion="no_nmda_gate")
+        nf = _eval_diam(plan_lesion="no_stdp_fwd")
+        no = _eval_diam(block=(short_n,), rev_lesion="no_obs_gaba", plan_lesion="no_obs_gaba")
+
+        metrics["open_ps"].append(op[0])
+        metrics["open_arr"].append(op[2])
+        metrics["open_h"].append(op[3])
+        metrics["blks_pl"].append(bs[1])
+        metrics["blks_arr"].append(bs[2])
+        metrics["blks_h"].append(bs[3])
+        metrics["blkl_ps"].append(bl[0])
+        metrics["blkb_arr"].append(bb[2])
+        metrics["norev_ps"].append(nr[0])
+        metrics["nonmda_ps"].append(nn[0])
+        metrics["nofwd_arr"].append(nf[2])
+        metrics["noobs_pl"].append(no[1])
+
+    avg = {k: float(np.mean(v)) for k, v in metrics.items()}
+    assert avg["open_ps"] > 90.0, f"Expected Diamond_Open P(Short) > 90%, got {avg['open_ps']:.1f}%"
+    assert avg["open_arr"] > 85.0, f"Expected Diamond_Open Arrive_G > 85%, got {avg['open_arr']:.1f}%"
+    assert avg["open_h"] <= 2.2, f"Expected Diamond_Open mean_hops <= 2.2, got {avg['open_h']:.2f}"
+
+    assert avg["blks_pl"] > 85.0, f"Expected Diamond_BlockShort P(Long) > 85%, got {avg['blks_pl']:.1f}%"
+    assert avg["blks_arr"] > 80.0, f"Expected Diamond_BlockShort Arrive_G > 80%, got {avg['blks_arr']:.1f}%"
+    assert avg["blks_h"] >= 3.2, f"Expected Diamond_BlockShort mean_hops >= 3.2, got {avg['blks_h']:.2f}"
+
+    assert avg["blkl_ps"] > 90.0, f"Expected Diamond_BlockLong P(Short) > 90%, got {avg['blkl_ps']:.1f}%"
+    assert avg["blkb_arr"] < 20.0, f"Expected Diamond_BlockBoth Arrive_G < 20%, got {avg['blkb_arr']:.1f}%"
+
+    assert 35.0 <= avg["norev_ps"] <= 65.0, f"Expected no_bwd_desirability ~50%, got {avg['norev_ps']:.1f}%"
+    assert 35.0 <= avg["nonmda_ps"] <= 65.0, f"Expected no_nmda_gate ~50%, got {avg['nonmda_ps']:.1f}%"
+    assert avg["nofwd_arr"] == 0.0, f"Expected no_stdp_fwd Arrive_G == 0%, got {avg['nofwd_arr']:.1f}%"
+    assert avg["noobs_pl"] < 25.0, f"Expected no_obs_gaba BlockShort P(Long) < 25%, got {avg['noobs_pl']:.1f}%"
+
+
+
 
 
 
