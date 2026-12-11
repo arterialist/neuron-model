@@ -1,0 +1,43 @@
+import Paula
+
+-- Automated zero-sorryAx axiom verification across EVERY theorem in the suite
+#print axioms Paula.Consistency.stepTick_preserves_invariant
+#print axioms Paula.Consistency.runTicks_preserves_invariant
+#print axioms Paula.Consistency.retrograde_preserves_bounds
+#print axioms Paula.Consistency.neuromod_ema_bounded
+#print axioms Paula.Consistency.refractory_isi_lower_bound
+#print axioms Paula.Consistency.rest_stability
+#print axioms Paula.Consistency.reward_hebb_contraction
+#print axioms Paula.Consistency.error_correcting_ltp_contraction
+#print axioms Paula.Consistency.passive_decay_contraction
+#print axioms Paula.Consistency.frac_delay_mass_conservation
+#print axioms Paula.Consistency.frac_delay_zero_reduces
+#print axioms Paula.Consistency.hazard_unclamped_threshold_spontaneous_firing
+#print axioms Paula.Consistency.hazard_b_threshold_isolated_tick
+#print axioms Paula.Consistency.hazard_error_correcting_ltd_repels
+#print axioms Paula.Consistency.hazard_legacy_mult_negative_weight_inversion
+#print axioms Paula.Consistency.hazard_fast_weight_decay_oscillation
+#print axioms Paula.Equivalence.ring_slot_injective
+#print axioms Paula.Equivalence.ring_no_premature_pop
+#print axioms Paula.Equivalence.rust_hillock_ring_exact
+#print axioms Paula.Equivalence.rust_event_wheel_exact
+#print axioms Paula.Equivalence.pytorch_prop_ring_exact
+#print axioms Paula.Equivalence.push_attenuate_eq_pop_attenuate
+#print axioms Paula.Equivalence.rust_plasticity_all_modes_exact
+#print axioms Paula.Equivalence.rust_retrograde_exact_when_mlen2
+#print axioms Paula.Equivalence.counterexample_rust_retro_mod_len_neq_2
+#print axioms Paula.Equivalence.torch_unpatched_reward_hebb_exact
+#print axioms Paula.Equivalence.counterexample_torch_legacy_LTD
+#print axioms Paula.Equivalence.counterexample_torch_error_correcting_5x
+#print axioms Paula.Equivalence.counterexample_torch_metaplastic_vlocal
+#print axioms Paula.Equivalence.torch_forward_seq_reduces_when_extensions_off
+#print axioms Paula.Equivalence.port_conformance_multi_tick_bisimulation
+#print axioms Paula.Equivalence.patched_pytorch_plasticity_exact
+#print axioms Paula.Equivalence.patchedPyTorchPort_conforms
+#print axioms Paula.Equivalence.patchedPyTorchPort_multi_tick_exact
+#print axioms Paula.Connectome.stepConnectome_preserves_invariant
+#print axioms Paula.Connectome.runConnectome_preserves_invariant
+#print axioms Paula.Connectome.connectome_delay_causality
+#print axioms Paula.Connectome.connectome_synaptic_isolation
+#print axioms Paula.Connectome.rust_connectome_event_wheel_exact
+#print axioms Paula.Connectome.connectome_multi_tick_bisimulation

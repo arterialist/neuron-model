@@ -1,0 +1,10 @@
+name = "paula-formal"
+version = "0.1.0"
+defaultTargets = ["Paula", "paula-oracle"]
+
+[[lean_lib]]
+name = "Paula"
+
+[[lean_exe]]
+name = "paula-oracle"
+root = "Paula.Oracle"

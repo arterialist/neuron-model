@@ -97,3 +97,13 @@ neuron/_paula_rust*.dylib
 !/snn_classification_realtime/foveation/recovered_snn_debug_tools/scripts/probe_memory_content.py
 !/snn_classification_realtime/foveation/recovered_snn_debug_tools/scripts/progress.py
 !/snn_classification_realtime/foveation/recovered_snn_debug_tools/scripts/README.md
+
+# Lean 4 formal verification & mechanistic interpretability
+formal/.lake/
+!formal/lake-manifest.json
+interpretability/checkpoints/
+interpretability/results/
+interpretability/figures/
+interpretability/**/*.pt
+!/interpretability/experiments/
+!/interpretability/experiments/**
