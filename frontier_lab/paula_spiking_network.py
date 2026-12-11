@@ -277,8 +277,8 @@ class OnlineEIDecorrelator:
         n = int(feats_raw.shape[0])
         if n <= 1:
             return
-        self.mu.copy_(feats_raw.mean(dim=0))
-        self.initialized = True
+        self.mu.zero_()
+        self.initialized = False
         self.W_inh.zero_()
         bs = max(2, min(int(batch_size), n))
         for st in range(max(1, int(steps))):
@@ -288,13 +288,7 @@ class OnlineEIDecorrelator:
                 s0 = (st * bs) % n
                 e0 = s0 + bs
                 fb = feats_raw[s0:e0] if e0 <= n else torch.cat([feats_raw[s0:], feats_raw[: e0 - n]], dim=0)
-            fc = fb - self.mu.unsqueeze(0)
-            y = fc - self.alpha * (fc @ self.W_inh)
-            cov_off = ((y.T @ y) / float(fb.shape[0])) * self.off_diag_mask
-            self.W_inh = (
-                torch.clamp(self.W_inh + self.eta * cov_off - self.decay * self.W_inh, -0.5, 0.5)
-                * self.off_diag_mask
-            )
+            self.transform(fb, update=True)
 
 
 class PAULASpikingLayer:
@@ -1746,16 +1740,11 @@ class PAULASpikingNetwork:
         )
         self.last_hidden_m_mag: float = 0.0
         self._ema_batch_novelty: float = 0.0
-        self._sleep_anchor_w = torch.zeros_like(self.readout_layer.u_i_info)
-        self._sleep_anchor_mask = torch.zeros((self.num_classes,), dtype=torch.bool, device=self.device)
-        self._sleep_anchor_age = torch.zeros((self.num_classes,), dtype=torch.long, device=self.device)
-        self._sleep_epoch: int = 0
         self._stream_step: int = 0
-        self._nov_fast: float = 0.0
-        self._nov_slow: float = 0.0
-        self._nov_inited: bool = False
-        self._last_trigger_step: int = -1000
-        self._last_seen_count: int = 0
+        self._lcne_S: float = 0.0
+        self._lcne_a: float = 0.0
+        self._lcne_fam: float = 0.0
+        self._lcne_inited: bool = False
         self.auto_trigger_steps: List[int] = []
 
     @torch.no_grad()
@@ -1904,51 +1893,39 @@ class PAULASpikingNetwork:
             else:
                 delta_ro = y_oh - probs  # [B, C] -> M_reward = relu(delta), M_stress = relu(-delta)
 
-        # Boundary-free autonomous surprise trigger for online HLOP commit and offline sleep bursts
+        # Boundary-free Model-H PAULA LC-NE Spiking Novelty Neuron for online HLOP commit & sleep bursts
         if cfg.hlop_online_streaming or cfg.auto_sleep_enabled:
-            seen_m = self.readout_layer.u_i_plast.mean(dim=0) > 0.05
-            cur_seen = int(seen_m.sum().item())
-            v_true = V_ro[torch.arange(V_ro.shape[0], device=self.device), yb]
+            v_fam_src = V_ro
             if (not cfg.cil_mode) and cfg.ro_cosine_homeo and self.n_ro_windows > 1:
-                v_true = v_true / max(1e-4, float(cfg.ro_cosine_gain))
-            rpe_now = float(torch.clamp(1.0 - v_true, 0.0, 2.0).mean().item())
-            if not self._nov_inited:
-                self._nov_fast = rpe_now
-                self._nov_slow = rpe_now
-                self._nov_inited = True
+                v_fam_src = v_fam_src / max(1e-4, float(cfg.ro_cosine_gain))
+            fam_now = float(torch.clamp(v_fam_src.max(dim=1).values, 0.0, 1.0).mean().item())
+            if not self._lcne_inited:
+                self._lcne_fam = fam_now
+                self._lcne_inited = True
             else:
-                self._nov_fast = 0.65 * self._nov_fast + 0.35 * rpe_now
-            if self._stream_step < int(cfg.surprise_warmup_steps):
-                self._last_seen_count = max(self._last_seen_count, cur_seen)
-            ready_tr = (
-                self._stream_step >= int(cfg.surprise_warmup_steps)
-                and (self._stream_step - self._last_trigger_step) >= int(cfg.surprise_min_steps)
-                and cur_seen >= 2
-            )
-            rpe_burst = (self._nov_fast - self._nov_slow) > float(cfg.surprise_trigger_delta)
-            recruit_burst = cur_seen >= (self._last_seen_count + 2)
-            if ready_tr and (rpe_burst or recruit_burst):
-                self.auto_trigger_steps.append(int(self._stream_step))
-                self._last_trigger_step = int(self._stream_step)
-                self._last_seen_count = max(self._last_seen_count, cur_seen)
-                if cfg.hlop_online_streaming:
-                    for h_lyr in self.hidden_layers:
-                        h_lyr.commit_hlop_working()
-                if cfg.auto_sleep_enabled:
-                    self.sleep_replay_consolidation(
-                        mode=str(cfg.auto_sleep_mode),
-                        n_steps=int(cfg.auto_sleep_steps),
-                        batch_size=32,
-                        noise_std=float(cfg.auto_sleep_noise_std),
-                        lr_sleep_ro=float(cfg.auto_sleep_lr_ro),
-                        lr_sleep_hid=float(cfg.auto_sleep_lr_hid),
-                        T_dream=T_len,
-                        seed=self.seed + 1313 + len(self.auto_trigger_steps),
-                    )
-                self._nov_slow = self._nov_fast
-            elif not ready_tr and self._stream_step >= int(cfg.surprise_warmup_steps):
-                self._last_seen_count = max(self._last_seen_count, cur_seen)
-            self._nov_slow = 0.94 * self._nov_slow + 0.06 * rpe_now
+                u_nov = max(0.0, self._lcne_fam - fam_now - 0.06)
+                self._lcne_S = max(0.0, 0.72 * self._lcne_S + 1.15 * u_nov)
+                r_nov = 0.24 + 1.40 * self._lcne_a
+                if self._lcne_S >= r_nov:
+                    self._lcne_S = 0.0
+                    self._lcne_a = min(2.0, self._lcne_a + 0.90)
+                    self.auto_trigger_steps.append(int(self._stream_step))
+                    if cfg.hlop_online_streaming:
+                        for h_lyr in self.hidden_layers:
+                            h_lyr.commit_hlop_working()
+                    if cfg.auto_sleep_enabled:
+                        self.sleep_replay_consolidation(
+                            mode=str(cfg.auto_sleep_mode),
+                            n_steps=int(cfg.auto_sleep_steps),
+                            batch_size=32,
+                            noise_std=float(cfg.auto_sleep_noise_std),
+                            lr_sleep_ro=float(cfg.auto_sleep_lr_ro),
+                            lr_sleep_hid=float(cfg.auto_sleep_lr_hid),
+                            T_dream=T_len,
+                            seed=self.seed + 1313 + len(self.auto_trigger_steps),
+                        )
+                self._lcne_a *= 0.93
+                self._lcne_fam = 0.88 * self._lcne_fam + 0.12 * fam_now
             self._stream_step += 1
 
         # Propagate RetrogradeSignalEvent upstream BEFORE updating downstream weights
@@ -2158,19 +2135,6 @@ class PAULASpikingNetwork:
         cfg = self.cfg
         seen_mask = self.readout_layer.u_i_plast.mean(dim=0) > 0.05
         seen_ids = torch.nonzero(seen_mask, as_tuple=False).squeeze(1)
-        if seen_ids.numel() < 1:
-            return {"replayed_classes": 0.0, "mean_margin": 0.0}
-
-        w_ro_cur = self.readout_layer.u_i_info.detach() / torch.clamp(
-            self.readout_layer.u_i_info.detach().norm(dim=0, keepdim=True), min=1e-6
-        )
-        new_seen = seen_mask & (~self._sleep_anchor_mask)
-        if new_seen.any():
-            self._sleep_epoch += 1
-            self._sleep_anchor_w[:, new_seen] = w_ro_cur[:, new_seen].detach().clone()
-            self._sleep_anchor_age[new_seen] = int(self._sleep_epoch)
-            self._sleep_anchor_mask |= new_seen
-
         if seen_ids.numel() < 2:
             return {"replayed_classes": float(int(seen_ids.numel())), "mean_margin": 0.0}
 
@@ -2181,10 +2145,6 @@ class PAULASpikingNetwork:
             or self.multiscale_readout
         ):
             eff_mode = "readout_src"
-
-        W_proto = torch.where(self._sleep_anchor_mask.unsqueeze(0), self._sleep_anchor_w, w_ro_cur)
-        has_older_newer = bool((self._sleep_anchor_age[seen_ids].max() > self._sleep_anchor_age[seen_ids].min()).item())
-        age_all = self._sleep_anchor_age.unsqueeze(0)
 
         g_sl = torch.Generator(device="cpu").manual_seed(self.seed + 1111 if seed is None else int(seed))
         seen_f = seen_mask.to(torch.float32).unsqueeze(0)
@@ -2205,12 +2165,15 @@ class PAULASpikingNetwork:
 
         try:
             for _ in range(int(n_steps)):
+                w_ro_live = self.readout_layer.u_i_info.detach() / torch.clamp(
+                    self.readout_layer.u_i_info.detach().norm(dim=0, keepdim=True), min=1e-6
+                )
                 pick = torch.randint(0, int(seen_ids.numel()), (int(batch_size),), generator=g_sl)
                 yb = seen_ids[pick]
                 B = int(yb.numel())
                 y_oh = torch.zeros((B, self.num_classes), dtype=torch.float32, device=self.device)
                 y_oh.scatter_(1, yb.view(-1, 1), 1.0)
-                proto = W_proto[:, yb].T  # [B, ro_in_dim]
+                proto = w_ro_live[:, yb].T  # [B, ro_in_dim]
 
                 outs_sl: List[Dict[str, Any]] = []
                 if eff_mode == "generative_src":
@@ -2254,7 +2217,6 @@ class PAULASpikingNetwork:
 
                 if (
                     eff_mode == "generative_src"
-                    and has_older_newer
                     and self.hidden_layers
                     and self.learn_hidden
                     and float(lr_sleep_hid) > 0.0
@@ -4369,6 +4331,7 @@ class SymbolicAssemblyPAULASubstrate:
         use_hdp_lpl: bool = False,
         use_resonant_sens: bool = False,
         use_ei_decorr: bool = False,
+        spiking_ei_stage2: bool = False,
         flat_sdr: bool = False,
         seed: int = 11,
         device: Optional[torch.device] = None,
@@ -4385,6 +4348,7 @@ class SymbolicAssemblyPAULASubstrate:
         self.eta_sym = float(eta_sym)
         self.eta_trans = float(eta_trans)
         self.use_hdp_lpl = bool(use_hdp_lpl)
+        self.spiking_ei_stage2 = bool(spiking_ei_stage2)
         self.flat_sdr = bool(flat_sdr)
         self.seed = int(seed)
         self.device = device if device is not None else torch.device("cpu")
@@ -4703,10 +4667,32 @@ class SymbolicAssemblyPAULASubstrate:
         return mse_last
 
     @torch.no_grad()
+    def _spiking_ei_discretize(self, feats_n: torch.Tensor) -> torch.Tensor:
+        """Pure Model-H + PV basket lateral competition Stage-2 SDR (0% torch.topk)."""
+        B = int(feats_n.shape[0])
+        I_ext = feats_n @ self.W_sym
+        S = torch.zeros_like(I_ext)
+        O_ever = torch.zeros_like(I_ext)
+        I_pv = torch.zeros((B, 1), dtype=torch.float32, device=self.device)
+        p_target = float(self.k_asm) / float(max(1, self.n_assemblies))
+        for t in range(12):
+            ramp = 0.06 * float(t)
+            I_net = (I_ext - self.r_sym.unsqueeze(0) + ramp) - 2.2 * I_pv
+            S = 0.65 * S + 0.35 * I_net
+            fired = ((S >= 0.22) & (O_ever < 0.5)).to(torch.float32)
+            O_ever = torch.clamp(O_ever + fired, 0.0, 1.0)
+            I_pv = I_pv + 0.55 * (O_ever.mean(dim=1, keepdim=True) / max(1e-4, p_target))
+        if self.flat_sdr:
+            return O_ever
+        return F.normalize(O_ever, dim=1, eps=1e-6)
+
+    @torch.no_grad()
     def discretize_feats(self, feats_n: torch.Tensor, *, lesion_mode: Optional[str] = None) -> torch.Tensor:
-        """Stage-2 Assembly Calculus cap: collapse continuous features into k-WTA discrete symbol attractors."""
+        """Stage-2 Assembly Calculus cap: collapse continuous features into discrete symbol attractors."""
         if lesion_mode == "no_discretize":
             return F.normalize(feats_n @ self.W_sym, dim=1, eps=1e-6)
+        if self.spiking_ei_stage2:
+            return self._spiking_ei_discretize(feats_n)
         logits = (feats_n @ self.W_sym) - self.r_sym.unsqueeze(0)
         vals, idx = torch.topk(logits, k=self.k_asm, dim=1, largest=True)
         S_asm = torch.zeros_like(logits)
@@ -4734,6 +4720,53 @@ class SymbolicAssemblyPAULASubstrate:
         """Pure 0%-label Stage-2 Oja-Hebbian competitive cell-assembly formation with view invariance."""
         x_t = torch.from_numpy(np.asarray(X_words, dtype=np.float32))
         rng = np.random.default_rng(self.seed + 505 if seed is None else int(seed))
+        target_freq = float(self.k_asm) / float(self.n_assemblies)
+
+        if self.spiking_ei_stage2:
+            n = len(x_t)
+            if n == 0:
+                return
+            update_decorr = self.sens_decorr is not None
+            update_mu_flag = self.sens_decorr is None
+            seed_buf: List[torch.Tensor] = []
+            seed_cnt = 0
+            for ep in range(max(1, int(epochs))):
+                lrs = 0.30 + 0.70 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, int(epochs)))))
+                perm = rng.permutation(n)
+                for s0 in range(0, n, batch_size):
+                    xb = x_t[perm[s0 : s0 + batch_size]].to(self.device)
+                    if xb.shape[0] == 0:
+                        continue
+                    f_b, _ = self._extract_sens_feat_tensor(xb, training=False, update_mu=(update_mu_flag or update_decorr))
+                    if not self._sym_seeded:
+                        seed_buf.append(f_b)
+                        seed_cnt += int(f_b.shape[0])
+                        if seed_cnt >= self.n_assemblies:
+                            f_cat = torch.cat(seed_buf, dim=0)[: self.n_assemblies]
+                            self.W_sym.copy_(F.normalize(f_cat.T, dim=0, eps=1e-6))
+                            self._sym_seeded = True
+                            seed_buf.clear()
+                        continue
+                    O_sp = self._spiking_ei_discretize(f_b)
+                    y_proj = f_b @ self.W_sym
+                    dW = (
+                        self.eta_sym
+                        * lrs
+                        * ((f_b.T @ O_sp) - self.W_sym * (O_sp * y_proj).sum(dim=0, keepdim=True))
+                        / float(max(1, len(f_b)))
+                    )
+                    self.W_sym = F.normalize(self.W_sym + dW, dim=0, eps=1e-6)
+                    self.F_sym = 0.90 * self.F_sym + 0.10 * O_sp.mean(dim=0)
+                    self.r_sym = torch.clamp(self.r_sym + 0.08 * (self.F_sym - target_freq), -0.8, 0.8)
+            if not self._sym_seeded and seed_buf:
+                f_cat = torch.cat(seed_buf, dim=0)
+                k_have = int(f_cat.shape[0])
+                if k_have > 0:
+                    idx_rep = torch.arange(self.n_assemblies, device=self.device) % k_have
+                    self.W_sym.copy_(F.normalize(f_cat[idx_rep].T, dim=0, eps=1e-6))
+                    self._sym_seeded = True
+            return
+
         # Settle causal Földiák anti-Hebbian E-I lateral weights before seeding assembly prototypes
         if self.sens_decorr is not None and len(x_t) > 1:
             raw_parts = []
@@ -4755,7 +4788,6 @@ class SymbolicAssemblyPAULASubstrate:
         update_during_asm = self.sens_decorr is None
 
         n = len(x_t)
-        target_freq = float(self.k_asm) / float(self.n_assemblies)
         off_eye_asm = 1.0 - torch.eye(self.n_assemblies, dtype=torch.float32, device=self.device)
         for ep in range(epochs):
             lrs = 0.30 + 0.70 * 0.5 * (1.0 + float(np.cos(np.pi * ep / max(1, epochs))))
@@ -6176,17 +6208,10 @@ class SpikingHippocampalPAULAGraph:
                 su = torch.cat(su_parts, dim=0).to(device=self.device, dtype=torch.float32)
                 sv = torch.cat(sv_parts, dim=0).to(device=self.device, dtype=torch.float32)
 
-                # 1. Local PAULA E_dir CA3 auto-associative attractor cleanup
+                # 1. Local PAULA E_dir CA3 auto-associative attractor cleanup (masked-input local cleanup)
                 sb = torch.cat([su, sv], dim=0)
-                if peer_cleanup and len(sb) > 6:
-                    G = sb @ sb.T
-                    G.fill_diagonal_(-1e9)
-                    _, nn_idx = torch.topk(G, k=min(5, len(sb) - 1), dim=1)
-                    s_in = sb
-                    s_targ = sb[nn_idx].mean(dim=1)
-                else:
-                    s_in = sb * (torch.rand_like(sb) >= 0.30).to(torch.float32)
-                    s_targ = sb
+                s_in = sb * (torch.rand_like(sb) >= 0.30).to(torch.float32)
+                s_targ = sb
                 ea = s_targ - torch.sigmoid(s_in @ self.W_auto + self.b_auto)
                 ga = ((s_in.T @ ea) / float(len(sb))) * self._off_eye
                 wd_inc = 0.015 if reset else 0.0
@@ -6270,16 +6295,9 @@ class SpikingHippocampalPAULAGraph:
             sv = torch.cat(sv_parts, dim=0).to(device=self.device, dtype=torch.float32)
             sb = torch.cat([su, sv], dim=0)
 
-            # 1. Local PAULA E_dir CA3 auto-associative attractor cleanup
-            if peer_cleanup and len(sb) > 6:
-                G = sb @ sb.T
-                G.fill_diagonal_(-1e9)
-                _, nn_idx = torch.topk(G, k=min(5, len(sb) - 1), dim=1)
-                s_in = sb
-                s_targ = sb[nn_idx].mean(dim=1)
-            else:
-                s_in = sb * (torch.rand_like(sb) >= 0.30).to(torch.float32)
-                s_targ = sb
+            # 1. Local PAULA E_dir CA3 auto-associative attractor cleanup (masked-input local cleanup)
+            s_in = sb * (torch.rand_like(sb) >= 0.30).to(torch.float32)
+            s_targ = sb
             ea = s_targ - torch.sigmoid(s_in @ self.W_auto + self.b_auto)
             ga = ((s_in.T @ ea) / float(len(sb))) * self._off_eye
             self._rms_edir_step(self.W_auto, self.v_auto, ga, 0.045 * lrs, decay=wd_auto, clamp_lo=-3.5, clamp_hi=3.5)
@@ -6728,6 +6746,307 @@ class SpikingHippocampalPAULAGraph:
             O_cur = O_next
 
         return {"O_plan": torch.stack(traj, dim=1), "hit_hop": hit_hop}
+
+
+class PurePAULAHippocampalCircuit:
+    """100% Pure PAULA Model-H Spiking Hippocampal CA3 + 2-Compartment Larkum BAC Planning Circuit.
+
+    Implements genuine biological spiking hippocampal memory and planning without ML shortcuts:
+      - Zero sigmoid/RMSProp/autograd
+      - Zero topk/kwta, median(), F.normalize cosine vetoes, or batch k-NN
+      - Zero counterfactual ratios or external Python sweep/Bellman dispatchers
+      - Local presynaptically centered PAULA Section 5.A F_avg linear-threshold plasticity (W_auto, W_fwd, W_rev)
+      - Causal Turrigiano homeostatic synaptic scaling (g_syn)
+      - Phase 1: Continuous Model-H reverse goal wave -> graded theta-phase apical NMDA trace (V_apical)
+      - Phase 2: Continuous Model-H forward 2-compartment Larkum BAC planning + PV basket competition + obstacle GABA
+      - Physical PAULA Goal-Detector neuron emitting binary {0, 1} coincidence spikes
+      - 0%-data spontaneous CA3 noise SWR sleep replay with Bi-Poo asymmetric STDP into neocortical W_ctx
+    """
+
+    def __init__(
+        self,
+        n_neurons: int,
+        *,
+        k_est: float = 6.0,
+        seed: int = 42,
+        device: Optional[torch.device] = None,
+    ):
+        self.A = int(n_neurons)
+        self.k_est = float(k_est)
+        self.seed = int(seed)
+        self.device = device if device is not None else torch.device("cpu")
+        self.off = 1.0 - torch.eye(self.A, dtype=torch.float32, device=self.device)
+        self.reset_synapses()
+
+    def reset_synapses(self) -> None:
+        self.W_auto = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.W_fwd = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.W_rev = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.W_ctx = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
+        self.F_avg = torch.full((self.A,), self.k_est / float(max(1, self.A)), dtype=torch.float32, device=self.device)
+        self.g_syn: float = 1.0
+        self.mu_exc: float = 0.65
+
+    @torch.no_grad()
+    def learn_transitions(
+        self,
+        S_u_list: List[torch.Tensor],
+        S_v_list: List[torch.Tensor],
+        *,
+        epochs: int = 35,
+        n_per_pair: int = 16,
+        lr: float = 0.14,
+        reset: bool = True,
+        seed: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """Learn CA3 auto-association and asymmetric forward/reverse STDP edges from u -> v spike pairs."""
+        if reset:
+            self.reset_synapses()
+        rng = np.random.default_rng(self.seed + 101 if seed is None else int(seed))
+        m_pairs = len(S_u_list)
+        if m_pairs == 0:
+            return {"w_fwd_rms": 0.0, "w_rev_rms": 0.0, "w_auto_rms": 0.0, "g_syn": float(self.g_syn)}
+
+        for ep in range(int(epochs)):
+            lrs = 0.35 + 0.65 * 0.5 * (1.0 + float(np.cos(np.pi * ep / float(max(1, epochs)))))
+            eta = float(lr) * lrs
+            order = rng.permutation(m_pairs)
+            dWa = torch.zeros_like(self.W_auto)
+            dWf = torch.zeros_like(self.W_fwd)
+            dWr = torch.zeros_like(self.W_rev)
+            n_tot = 0
+            for m in order:
+                um = S_u_list[int(m)]
+                vm = S_v_list[int(m)]
+                iu = rng.integers(0, len(um), size=int(n_per_pair))
+                iv = rng.integers(0, len(vm), size=int(n_per_pair))
+                su = um[iu].to(device=self.device, dtype=torch.float32)
+                sv = vm[iv].to(device=self.device, dtype=torch.float32)
+                sb = torch.cat([su, sv], dim=0)
+                # PAULA Section 5.A local firing-rate homeostasis
+                self.F_avg = 0.96 * self.F_avg + 0.04 * sb.mean(dim=0)
+                # 1. Local masked-input CA3 auto-association
+                mask = (torch.rand_like(sb) >= 0.30).to(torch.float32)
+                sb_c = (sb * mask) - self.F_avg.unsqueeze(0)
+                ea = sb - torch.clamp(sb_c @ self.W_auto, 0.0, 1.2)
+                dWa += (sb_c.T @ ea) * self.off
+                # 2. Asymmetric causal STDP forward (u -> v) and reverse (v -> u)
+                su_c = su - self.F_avg.unsqueeze(0)
+                sv_c = sv - self.F_avg.unsqueeze(0)
+                ef = sv - torch.clamp(su_c @ self.W_fwd, 0.0, 1.2)
+                er = su - torch.clamp(sv_c @ self.W_rev, 0.0, 1.2)
+                dWf += (su_c.T @ ef) * self.off
+                dWr += (sv_c.T @ er) * self.off
+                n_tot += len(su)
+                # Causal Turrigiano homeostatic scaling tracker
+                pred_f = torch.clamp(su_c @ self.W_fwd, 0.0, 1.2)
+                act_mean = float((pred_f * sv).sum().item() / max(1.0, float(sv.sum().item())))
+                self.mu_exc = 0.94 * self.mu_exc + 0.06 * act_mean
+            inv_n = 1.0 / float(max(1, n_tot))
+            wd = 0.008 if reset else 0.002
+            self.W_auto = torch.clamp(self.W_auto + eta * (dWa * (0.5 * inv_n) - wd * self.W_auto), -1.5, 1.5) * self.off
+            self.W_fwd = torch.clamp(self.W_fwd + eta * (dWf * inv_n - wd * self.W_fwd), -1.5, 1.5) * self.off
+            self.W_rev = torch.clamp(self.W_rev + eta * (dWr * inv_n - wd * self.W_rev), -1.5, 1.5) * self.off
+        self.g_syn = float(np.clip(0.65 / max(0.12, self.mu_exc), 0.9, 5.0))
+        return {
+            "w_fwd_rms": float(torch.sqrt((self.W_fwd * self.W_fwd).mean()).item()),
+            "w_rev_rms": float(torch.sqrt((self.W_rev * self.W_rev).mean()).item()),
+            "w_auto_rms": float(torch.sqrt((self.W_auto * self.W_auto).mean()).item()),
+            "g_syn": float(self.g_syn),
+        }
+
+    @torch.no_grad()
+    def _build_obs_gaba(self, O_obs: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if O_obs is None:
+            return None
+        ov = O_obs.to(device=self.device, dtype=torch.float32)
+        if ov.ndim == 1:
+            ov = ov.unsqueeze(0)
+        ov_c = ov - self.F_avg.unsqueeze(0)
+        ov_ca3 = torch.relu(ov_c @ self.W_auto * self.g_syn)
+        return torch.clamp(ov + 0.80 * ov_ca3, 0.0, 1.5)
+
+    @torch.no_grad()
+    def run_spiking_plan(
+        self,
+        O_start: torch.Tensor,
+        O_goal: torch.Tensor,
+        *,
+        O_obs: Optional[torch.Tensor] = None,
+        T_rev: int = 52,
+        T_plan: int = 72,
+        lesion_mode: Optional[str] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Pure PAULA Model-H reverse goal wave + 2-compartment Larkum BAC forward planning."""
+        B, A = O_start.shape
+        O_s = O_start.to(device=self.device, dtype=torch.float32)
+        O_g = O_goal.to(device=self.device, dtype=torch.float32)
+        k_est = float(torch.clamp(self.F_avg.sum(), min=2.0).item())
+        obs_gaba = None if (O_obs is None or lesion_mode == "no_obs_gaba") else self._build_obs_gaba(O_obs)
+        if obs_gaba is not None and obs_gaba.shape[0] == 1 and B > 1:
+            obs_gaba = obs_gaba.expand(B, -1)
+
+        # Phase 1: Pure Model-H PAULA Reverse Goal Wave -> Graded Apical NMDA Trace
+        V_apical = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        O_rev_seq = torch.zeros((int(T_rev), B, A), dtype=torch.float32, device=self.device)
+        if int(T_rev) > 0 and lesion_mode not in ("no_reverse", "no_nmda_gating"):
+            S_r = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+            z_r = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+            a_r = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+            ref_r = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+            O_prev = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+            for t in range(int(T_rev)):
+                z_r = 0.78 * z_r + O_prev
+                z_rc = z_r - self.F_avg.unsqueeze(0) * (z_r.sum(dim=1, keepdim=True) / k_est)
+                I_syn = (z_rc @ self.W_rev) * (2.65 * self.g_syn) + (z_rc @ self.W_auto) * (0.20 * self.g_syn)
+                I_pv = 0.45 * (O_prev.sum(dim=1, keepdim=True) / k_est)
+                I_theta = 0.25 * (float(t) / float(max(1, int(T_rev))))
+                I_net = I_syn + 1.05 * O_g - I_pv - 0.55 * a_r - I_theta
+                if obs_gaba is not None:
+                    I_net = I_net - 2.8 * obs_gaba
+                S_r = torch.clamp(0.72 * S_r + 0.34 * I_net, min=0.0)
+                O_cur = ((S_r >= 0.46) & (ref_r <= 0.0)).to(torch.float32)
+                S_r = torch.where(O_cur > 0.5, torch.zeros_like(S_r), S_r)
+                ref_r = torch.where(O_cur > 0.5, torch.full_like(ref_r, 2.0), torch.clamp(ref_r - 1.0, min=0.0))
+                a_r = 0.94 * a_r + 0.32 * O_cur
+                V_apical = torch.clamp(0.99 * V_apical + 0.22 * (0.93 ** t) * O_cur, 0.0, 1.0)
+                O_rev_seq[t] = O_cur
+                O_prev = O_cur
+
+        # Phase 2: Pure Model-H PAULA Forward 2-Compartment Larkum BAC Planning
+        S_f = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        z_f = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        a_f = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        ref_f = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        O_prev = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        O_plan_seq = torch.zeros((int(T_plan), B, A), dtype=torch.float32, device=self.device)
+        S_gdet = torch.zeros((B,), dtype=torch.float32, device=self.device)
+        O_gdet_seq = torch.zeros((int(T_plan), B), dtype=torch.float32, device=self.device)
+        first_hit_t = torch.full((B,), -1.0, dtype=torch.float32, device=self.device)
+
+        for t in range(int(T_plan)):
+            z_f = 0.80 * z_f + O_prev
+            z_fc = z_f - self.F_avg.unsqueeze(0) * (z_f.sum(dim=1, keepdim=True) / k_est)
+            if lesion_mode == "no_fwd":
+                I_basal = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+            else:
+                I_basal = (z_fc @ self.W_fwd) * (3.10 * self.g_syn) + (z_fc @ self.W_auto) * (0.45 * self.g_syn)
+            if int(T_rev) == 0 or lesion_mode in ("no_reverse", "no_nmda_gating"):
+                I_exc = I_basal
+            else:
+                I_exc = torch.relu(I_basal) * (1.0 + 3.2 * V_apical) - torch.relu(-I_basal)
+            I_cue = 1.15 * O_s if t < 3 else 0.0
+            I_pv = 0.48 * (O_prev.sum(dim=1, keepdim=True) / k_est)
+            I_net = I_exc + I_cue - I_pv - 0.65 * a_f
+            if obs_gaba is not None:
+                I_net = I_net - 2.8 * obs_gaba
+            S_f = torch.clamp(0.72 * S_f + 0.34 * I_net, min=0.0)
+            O_cur = ((S_f >= 0.46) & (ref_f <= 0.0)).to(torch.float32)
+            S_f = torch.where(O_cur > 0.5, torch.zeros_like(S_f), S_f)
+            ref_f = torch.where(O_cur > 0.5, torch.full_like(ref_f, 2.0), torch.clamp(ref_f - 1.0, min=0.0))
+            a_f = 0.96 * a_f + 0.36 * O_cur
+            O_plan_seq[t] = O_cur
+            O_prev = O_cur
+
+            if t >= 1:
+                g_ov = (O_cur * O_g * (1.0 - O_s)).sum(dim=1) / torch.clamp((O_g * (1.0 - O_s)).sum(dim=1), min=1.0)
+                S_gdet = torch.clamp(0.84 * S_gdet + 0.48 * g_ov, 0.0, 2.0)
+                o_gd = (S_gdet >= 0.40).to(torch.float32)
+                O_gdet_seq[t] = o_gd
+                first_hit_t = torch.where((o_gd > 0.5) & (first_hit_t < 0.0), torch.full_like(first_hit_t, float(t)), first_hit_t)
+
+        return {
+            "O_rev_seq": O_rev_seq,
+            "O_plan_seq": O_plan_seq,
+            "V_apical": V_apical,
+            "O_gdet_seq": O_gdet_seq,
+            "first_hit_t": first_hit_t,
+            "goal_spikes": O_gdet_seq.sum(dim=0),
+        }
+
+    @torch.no_grad()
+    def sleep_swr_replay(
+        self,
+        *,
+        n_episodes: int = 400,
+        T_swr: int = 40,
+        lr_swr: float = 0.45,
+        seed: Optional[int] = None,
+    ) -> Dict[str, float]:
+        """0%-data spontaneous SWR sleep replay with Bi-Poo asymmetric STDP into neocortical W_ctx."""
+        rng = torch.Generator(device="cpu").manual_seed(self.seed + 777 if seed is None else int(seed))
+        B, A = int(n_episodes), self.A
+        k_est = float(torch.clamp(self.F_avg.sum(), min=2.0).item())
+        O_prev = (torch.rand((B, A), generator=rng) < (4.0 / float(max(1, A)))).to(device=self.device, dtype=torch.float32)
+        S = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        z = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        ref = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        O_start = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        for t in range(14):
+            z = 0.80 * z + O_prev
+            zc = z - self.F_avg.unsqueeze(0) * (z.sum(dim=1, keepdim=True) / k_est)
+            I_auto = (zc @ self.W_auto) * (4.20 * self.g_syn)
+            I_pv = 0.65 * (O_prev.sum(dim=1, keepdim=True) / k_est)
+            S = torch.clamp(0.72 * S + 0.35 * (I_auto - I_pv), min=0.0)
+            O_cur = ((S >= 0.42) & (ref <= 0.0)).to(torch.float32)
+            S = torch.where(O_cur > 0.5, torch.zeros_like(S), S)
+            ref = torch.where(O_cur > 0.5, torch.full_like(ref, 2.0), torch.clamp(ref - 1.0, min=0.0))
+            if t >= 9:
+                O_start = torch.clamp(O_start + O_cur, 0.0, 1.0)
+            O_prev = O_cur
+
+        z = O_start.clone()
+        a = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        ref.zero_()
+        S.zero_()
+        O_prev = O_start.clone()
+        hist: List[torch.Tensor] = [O_start.clone()]
+        e_pre = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+        dW_tc = torch.zeros_like(self.W_ctx)
+        n_act = 0
+        for _ in range(int(T_swr)):
+            z = 0.80 * z + O_prev
+            zc = z - self.F_avg.unsqueeze(0) * (z.sum(dim=1, keepdim=True) / k_est)
+            I_fwd = (zc @ self.W_fwd) * (3.10 * self.g_syn) + (zc @ self.W_auto) * (0.45 * self.g_syn)
+            I_pv = 0.48 * (O_prev.sum(dim=1, keepdim=True) / k_est)
+            S = torch.clamp(0.72 * S + 0.34 * (I_fwd - I_pv - 0.65 * a), min=0.0)
+            O_cur = ((S >= 0.46) & (ref <= 0.0)).to(torch.float32)
+            S = torch.where(O_cur > 0.5, torch.zeros_like(S), S)
+            ref = torch.where(O_cur > 0.5, torch.full_like(ref, 2.0), torch.clamp(ref - 1.0, min=0.0))
+            a = 0.96 * a + 0.36 * O_cur
+            if len(hist) >= 3:
+                e_pre = 0.94 * e_pre + hist[-3]
+                active = (e_pre.sum(dim=1) >= 2.0) & (O_cur.sum(dim=1) >= 2.0)
+                if active.any():
+                    ec = e_pre[active]
+                    oc = O_cur[active]
+                    dW_tc += ((ec.T @ oc) - (oc.T @ ec)) * self.off
+                    n_act += int(active.sum().item())
+            hist.append(O_cur)
+            O_prev = O_cur
+        if n_act > 0:
+            upd = dW_tc / float(n_act)
+            u_rms = float(torch.sqrt((upd * upd).mean()).item()) + 1e-8
+            w_rms = float(torch.sqrt((self.W_fwd * self.W_fwd).mean()).item()) + 1e-6
+            self.W_ctx = torch.clamp(self.W_ctx + float(lr_swr) * (w_rms / u_rms) * upd, -1.5, 1.5) * self.off
+        return {
+            "swr_active_steps": float(n_act),
+            "mean_start_k": float(O_start.sum(dim=1).mean().item()),
+        }
+
+    @torch.no_grad()
+    def evaluate_swr_one_step_ti(self, P_nodes: torch.Tensor) -> float:
+        """Evaluate 1-step cortical TI transitive readout on all non-adjacent (i, j) with j >= i + 2."""
+        P = P_nodes.to(device=self.device, dtype=torch.float32)
+        n = int(P.shape[0])
+        ok: List[float] = []
+        for i in range(n):
+            for j in range(i + 2, n):
+                sf = float(((P[i] @ self.W_ctx) * P[j]).sum().item())
+                sb = float(((P[j] @ self.W_ctx) * P[i]).sum().item())
+                ok.append(1.0 if sf > sb else (0.5 if sf == sb else 0.0))
+        return float(np.mean(ok) * 100.0) if ok else 0.0
+
 
 
 

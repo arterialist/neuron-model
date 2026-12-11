@@ -2380,6 +2380,268 @@ def test_spiking_hippocampal_paula_shortest_path_and_tolman_detour():
     assert avg["noobs_pl"] < 25.0, f"Expected no_obs_gaba BlockShort P(Long) < 25%, got {avg['noobs_pl']:.1f}%"
 
 
+def test_lcne_boundary_free_variable_task_sizes():
+    """Verify Model-H LC-NE spiking novelty neuron + live-weight sleep handle variable task sizes cleanly."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+
+    T, C = 28, 18
+    for split_seed, splits in ((175, [[0], [1, 2, 3], [4, 5]]), (176, [[0, 1, 2, 3], [4], [5]])):
+        rng = np.random.default_rng(split_seed)
+        X_list, y_list = [], []
+        for cls in range(6):
+            for _ in range(16):
+                x = (rng.random((T, C)) < 0.04).astype(np.float32) * 0.25
+                x[3:10, cls * 3 : cls * 3 + 3] = 1.0
+                x[14:21, (cls * 3 + 1) % C : (cls * 3 + 1) % C + 2] = 1.0
+                X_list.append(x)
+                y_list.append(cls)
+        X_all = np.stack(X_list, axis=0)
+        y_all = np.asarray(y_list, dtype=np.int64)
+
+        cfg = PAULASpikingConfig(
+            lambda_param=6.0,
+            r_base=0.25,
+            b_base=0.70,
+            c=3,
+            max_delay=8,
+            homeostatic_r=True,
+            ei_shunting=True,
+            eligibility_traces=True,
+            retrograde_credit="aligned_retro",
+            local_rms_norm=True,
+            n_ro_windows=4,
+            n_branches=2,
+            dendritic_nonlin="bipolar_nmda",
+            metaplastic_consolidation=True,
+            alpha_consol=2.5,
+            beta_consol=18.0,
+            cil_mode=True,
+            ro_norm_homeostasis=True,
+            cil_drift_free=True,
+            beta_col_shield=25.0,
+            neuron_consolidation=True,
+            alpha_neuron_consol=0.25,
+            beta_neuron_consol=18.0,
+            hlop_subspace_dim=16,
+            hlop_eta=0.04,
+            hlop_proj_strength=0.80,
+            hlop_online_streaming=True,
+            auto_sleep_enabled=True,
+            auto_sleep_mode="readout_src",
+            auto_sleep_steps=20,
+            eta_post=0.008,
+            eta_ro=0.05,
+            wd_ro=0.02,
+        )
+        net = PAULASpikingNetwork(C, [48], 6, cfg=cfg, learn_hidden=True, hid_init_scale=3.2, seed=split_seed)
+        assert not hasattr(net, "_sleep_anchor_w")
+
+        for clist in splits:
+            tm = np.isin(y_all, clist)
+            xt, yt = X_all[tm], y_all[tm]
+            for _ in range(12):
+                perm = rng.permutation(len(xt))
+                for s0 in range(0, len(xt), 16):
+                    idx = perm[s0 : s0 + 16]
+                    net.train_step_online(torch.from_numpy(xt[idx]), torch.from_numpy(yt[idx]))
+
+        n_trig = len(net.auto_trigger_steps)
+        used_dims = int(net.hidden_layers[0]._hlop_used)
+        h_act = net.hidden_layers[0].H_sub[:used_dims]
+        gram = h_act @ h_act.T
+        assert 1 <= n_trig <= 6, f"Expected 1..6 LC-NE triggers for {splits}, got {n_trig}"
+        assert used_dims >= 4 and float((gram - torch.eye(used_dims)).abs().max().item()) < 1e-4
+        acc = float((net.predict_scores(X_all, batch_size=32).argmax(axis=1) == y_all).mean() * 100.0)
+        assert acc >= 85.0, f"Expected LC-NE continual acc >= 85% for {splits}, got {acc:.2f}%"
+
+
+def test_causal_streaming_ei_spiking_stage2_no_topk():
+    """Verify strictly causal OnlineEIDecorrelator + spiking E-I Stage-2 emits binary SDRs with >2.5x SNR."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+
+    rng = np.random.default_rng(177)
+    T, C, K = 24, 18, 6
+    X_list, y_list = [], []
+    for i in range(120):
+        cls = i % K
+        x = (rng.random((T, C)) < 0.04).astype(np.float32) * 0.3
+        x[3:10, cls * 3 : cls * 3 + 3] = 1.0
+        x[13:20, (cls * 3 + 1) % C : (cls * 3 + 1) % C + 2] = 1.0
+        X_list.append(x)
+        y_list.append(cls)
+    X_np = np.stack(X_list, axis=0)
+    y_np = np.asarray(y_list, dtype=np.int64)
+
+    sub = SymbolicAssemblyPAULASubstrate(
+        C,
+        h_sens=64,
+        n_assemblies=72,
+        k_asm=6,
+        n_ro_windows=2,
+        merge_dim=64,
+        max_delay=6,
+        n_branches=2,
+        use_hdp_lpl=True,
+        use_ei_decorr=True,
+        spiking_ei_stage2=True,
+        flat_sdr=True,
+        seed=177,
+    )
+    sub.train_sensory_unsupervised(X_np, epochs=5, batch_size=24, seed=177)
+    sub.train_assemblies_unsupervised(X_np, epochs=8, batch_size=24, seed=177)
+
+    feats_n, _ = sub._extract_sens_feat_tensor(torch.from_numpy(X_np), training=False, update_mu=False)
+    S = sub.discretize_feats(feats_n)
+    assert torch.all((S == 0.0) | (S == 1.0)), "Spiking E-I Stage-2 SDR must be strictly binary {0, 1}"
+    assert torch.isfinite(sub.W_sym).all() and torch.isfinite(sub.r_sym).all()
+
+    p = S.mean(dim=0, keepdim=True)
+    Sc = S - p
+    sim = (Sc @ Sc.T) / max(1.0, float(sub.k_asm))
+    eye_m = ~torch.eye(len(S), dtype=torch.bool)
+    yt = torch.from_numpy(y_np)
+    same_m = (yt.unsqueeze(1) == yt.unsqueeze(0)) & eye_m
+    diff_m = yt.unsqueeze(1) != yt.unsqueeze(0)
+    same_ov = float(sim[same_m].mean().item())
+    diff_ov = float(sim[diff_m].abs().mean().item())
+    snr = same_ov / max(1e-6, diff_ov)
+    assert same_ov > 0.10 and snr > 2.5, f"Expected same_ov>0.10 & SNR>2.5, got same={same_ov:.3f}, snr={snr:.2f}"
+
+
+def test_pure_paula_hippocampal_circuit_full_suite():
+    """Verify PurePAULAHippocampalCircuit passes TI + SWR sleep, Bridge, 2D Tree, Diamond, & 4-way lesions."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PurePAULAHippocampalCircuit
+
+    A, k = 64, 6
+
+    def _make_codes(n_nodes: int, seed: int) -> torch.Tensor:
+        r = np.random.default_rng(seed)
+        P = torch.zeros((n_nodes, A), dtype=torch.float32)
+        for i in range(n_nodes):
+            P[i, r.choice(A, size=k, replace=False)] = 1.0
+        return P
+
+    # 1. 7-item TI + 0%-data Bi-Poo STDP SWR sleep
+    P7 = _make_codes(7, 11)
+    hip_ti = PurePAULAHippocampalCircuit(A, k_est=k, seed=11)
+    hip_ti.learn_transitions([P7[i : i + 1].repeat(16, 1) for i in range(6)], [P7[i + 1 : i + 2].repeat(16, 1) for i in range(6)], epochs=35)
+    na_hits = []
+    lat_d1, lat_d5 = [], []
+    for i in range(7):
+        for j in range(i + 2, 7):
+            rf = hip_ti.run_spiking_plan(P7[i : i + 1], P7[j : j + 1], T_rev=0, T_plan=72, lesion_mode="no_reverse")
+            rb = hip_ti.run_spiking_plan(P7[j : j + 1], P7[i : i + 1], T_rev=0, T_plan=72, lesion_mode="no_reverse")
+            for k_sp in ("O_rev_seq", "O_plan_seq", "O_gdet_seq"):
+                assert torch.all((rf[k_sp] == 0.0) | (rf[k_sp] == 1.0)), f"{k_sp} must be binary {{0, 1}}"
+            sf, sb = float(rf["goal_spikes"].item()), float(rb["goal_spikes"].item())
+            na_hits.append(1.0 if sf > sb else (0.5 if sf == sb else 0.0))
+            tf = float(rf["first_hit_t"].item())
+            if tf >= 0:
+                if j - i == 1:
+                    lat_d1.append(tf)
+                elif j - i == 5:
+                    lat_d5.append(tf)
+    r_d1 = hip_ti.run_spiking_plan(P7[0:1], P7[1:2], T_rev=0, T_plan=72, lesion_mode="no_reverse")
+    r_d5 = hip_ti.run_spiking_plan(P7[0:1], P7[5:6], T_rev=0, T_plan=72, lesion_mode="no_reverse")
+    assert float(np.mean(na_hits) * 100.0) >= 80.0
+    assert float(r_d5["first_hit_t"].item()) > float(r_d1["first_hit_t"].item()) + 4.0
+
+    hip_ti.sleep_swr_replay(n_episodes=400, T_swr=40, lr_swr=0.45, seed=11)
+    assert hip_ti.evaluate_swr_one_step_ti(P7) >= 85.0
+
+    # 2. Disjoint Bridge Stitching (0->1->2 + 3->4->5, then incremental bridge 2->3)
+    P6 = _make_codes(6, 22)
+    hb = PurePAULAHippocampalCircuit(A, k_est=k, seed=22)
+    hb.learn_transitions([P6[i : i + 1].repeat(16, 1) for i in (0, 1, 3, 4)], [P6[i + 1 : i + 2].repeat(16, 1) for i in (0, 1, 3, 4)], epochs=35, reset=True)
+    assert float(hb.run_spiking_plan(P6[0:1], P6[5:6], T_rev=0, T_plan=72, lesion_mode="no_reverse")["goal_spikes"].item()) == 0.0
+    hb.learn_transitions([P6[2:3].repeat(16, 1)], [P6[3:4].repeat(16, 1)], epochs=25, reset=False)
+    assert float(hb.run_spiking_plan(P6[0:1], P6[5:6], T_rev=0, T_plan=72, lesion_mode="no_reverse")["goal_spikes"].item()) > 0.0
+    assert float(hb.run_spiking_plan(P6[5:6], P6[0:1], T_rev=0, T_plan=72, lesion_mode="no_reverse")["goal_spikes"].item()) == 0.0
+
+    # 3. 2D Depth-3 Tree (multi-seed)
+    for lm, lo, hi in ((None, 85.0, 100.1), ("no_reverse", 35.0, 65.0), ("no_nmda_gating", 35.0, 65.0)):
+        hits = []
+        for sd in range(4):
+            Pt = _make_codes(7, 100 + sd)
+            ht = PurePAULAHippocampalCircuit(A, k_est=k, seed=100 + sd)
+            et = [(0, 1), (0, 2), (1, 3), (1, 4), (2, 5), (2, 6)]
+            ht.learn_transitions([Pt[u : u + 1].repeat(16, 1) for u, _ in et], [Pt[v : v + 1].repeat(16, 1) for _, v in et], epochs=35)
+            for leaf, c_node, w_node in ((3, 1, 2), (4, 1, 2), (5, 2, 1), (6, 2, 1)):
+                out = ht.run_spiking_plan(Pt[0:1], Pt[leaf : leaf + 1], T_rev=52, T_plan=64, lesion_mode=lm)
+                osq = out["O_plan_seq"][4:28].sum(dim=0)[0]
+                sc, sw = float((osq * Pt[c_node]).sum().item()), float((osq * Pt[w_node]).sum().item())
+                hits.append(1.0 if sc > sw else (0.5 if sc == sw else 0.0))
+        acc_t = float(np.mean(hits) * 100.0)
+        assert lo <= acc_t <= hi, f"2D Tree lesion={lm} acc={acc_t:.1f}% outside [{lo}, {hi}]"
+
+    # 4. Symmetric Diamond + Tolman Detour + 4-way causal lesions (multi-seed)
+    d_stats = {n: [] for n in ("Open", "BlkS", "BlkL", "BlkB", "NoRev", "NoNMDA", "NoFwd", "NoObs", "tOpen", "tBlkS")}
+    for sd in range(6):
+        Pd = _make_codes(6, 200 + sd)
+        hd = PurePAULAHippocampalCircuit(A, k_est=k, seed=200 + sd)
+        ed = [(0, 1), (1, 5), (0, 2), (2, 3), (3, 4), (4, 5)]
+        hd.learn_transitions([Pd[u : u + 1].repeat(16, 1) for u, _ in ed], [Pd[v : v + 1].repeat(16, 1) for _, v in ed], epochs=35)
+        m1 = Pd[1] * (1.0 - Pd[0])
+        m2 = Pd[2] * (1.0 - Pd[0])
+        for name, obs, lm, want_short in (
+            ("Open", None, None, True),
+            ("BlkS", Pd[1:2], None, False),
+            ("BlkL", Pd[2:3], None, True),
+            ("BlkB", torch.clamp(Pd[1:2] + Pd[2:3], 0.0, 1.0), None, True),
+            ("NoRev", None, "no_reverse", True),
+            ("NoNMDA", None, "no_nmda_gating", True),
+            ("NoFwd", None, "no_fwd", True),
+            ("NoObs", Pd[1:2], "no_obs_gaba", False),
+        ):
+            out = hd.run_spiking_plan(Pd[0:1], Pd[5:6], O_obs=obs, T_rev=52, T_plan=72, lesion_mode=lm)
+            osq = out["O_plan_seq"][1:24].sum(dim=0)[0]
+            ss = float((osq * m1).sum().item() / max(1.0, float(m1.sum().item())))
+            sl = float((osq * m2).sum().item() / max(1.0, float(m2.sum().item())))
+            arr = 1.0 if float(out["goal_spikes"].item()) > 0 else 0.0
+            ft = float(out["first_hit_t"].item())
+            if name in ("BlkB", "NoFwd"):
+                d_stats[name].append(arr * 100.0)
+            else:
+                sc = (1.0 if ss > sl else (0.5 if ss == sl else 0.0)) if want_short else (1.0 if sl > ss else (0.5 if sl == ss else 0.0))
+                d_stats[name].append(sc * 100.0)
+            if name == "Open" and ft >= 0:
+                d_stats["tOpen"].append(ft)
+            if name == "BlkS" and ft >= 0:
+                d_stats["tBlkS"].append(ft)
+
+    assert np.mean(d_stats["Open"]) >= 80.0
+    assert np.mean(d_stats["BlkS"]) >= 85.0
+    assert np.mean(d_stats["tBlkS"]) > np.mean(d_stats["tOpen"]) + 2.0
+    assert np.mean(d_stats["BlkL"]) >= 85.0
+    assert np.mean(d_stats["BlkB"]) <= 15.0
+    assert np.mean(d_stats["NoRev"]) <= 65.0
+    assert np.mean(d_stats["NoNMDA"]) <= 65.0
+    assert np.mean(d_stats["NoFwd"]) == 0.0
+    assert np.mean(d_stats["NoObs"]) <= 30.0
+
+
+def test_forensic_purity_static_audit():
+    """Verify removed ML shortcuts, snapshot caches, and external monitors stay absent from paula_spiking_network.py."""
+    from pathlib import Path
+
+    src_path = Path(__file__).resolve().parents[1] / "frontier_lab" / "paula_spiking_network.py"
+    src = src_path.read_text(encoding="utf-8")
+    banned = (
+        "sb @ sb.T",
+        "_last_seen_count",
+        "_sleep_anchor_w",
+        "_sleep_anchor_mask",
+        "_is_same_concept",
+        "feats_raw.mean(dim=0)",
+    )
+    found = [tok for tok in banned if tok in src]
+    assert not found, f"Forensic audit failed: found banned tokens {found} in paula_spiking_network.py"
+
+
+
 
 
 
