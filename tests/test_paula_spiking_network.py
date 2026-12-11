@@ -2624,13 +2624,12 @@ def test_pure_paula_hippocampal_circuit_full_suite():
 
 
 def test_forensic_purity_static_audit():
-    """Verify 100% genuine PAULASpikingLayer subcircuits and zero banned ML/LIF shortcuts via AST & runtime checks."""
+    """Verify Single Unified PAULAConnectome Standard and zero Python inter-layer bridges via AST & runtime checks."""
     import ast
     from pathlib import Path
-    import torch
     from frontier_lab.paula_spiking_network import (
+        PAULAConnectome,
         PAULASpikingConfig,
-        PAULASpikingLayer,
         PAULASpikingNetwork,
         PurePAULAHippocampalCircuit,
         SpikingCognitivePAULACircuit,
@@ -2650,6 +2649,21 @@ def test_forensic_purity_static_audit():
         "_lcne_a",
         "_lcne_fam",
         "0.93 ** t",
+        "self.lcne_layer",
+        "self.sym_layer",
+        "self.ca3_rev_layer",
+        "self.ca3_fwd_layer",
+        "self.ca3_auto_layer",
+        "self.goal_det_layer",
+        "self.obs_gaba_layer",
+        "self.phase_layer",
+        "self.wm_layer",
+        "self.coinc_layer",
+        "self.rel_layer_3",
+        "self.acc_pos_layer_3",
+        "self.pfc_layer",
+        "for t_lc in range(8)",
+        "_spiking_obs_gaba",
     )
     found = [tok for tok in banned if tok in src]
     assert not found, f"Forensic audit failed: found banned tokens {found} in paula_spiking_network.py"
@@ -2710,31 +2724,25 @@ def test_forensic_purity_static_audit():
     cog_cls = _find_class("SpikingCognitivePAULACircuit")
     assert not ({"S_ph", "S_wm", "S_cc", "S_rel", "S_pfc"} & _assigned_var_names(cog_cls))
 
-    # Runtime isinstance(..., PAULASpikingLayer) checks across all brain subcircuits
+    # Runtime isinstance(..., PAULAConnectome) & anatomical slice checks across all 4 brain circuits
     net = PAULASpikingNetwork(8, [16], 4, cfg=PAULASpikingConfig(hlop_online_streaming=True, auto_sleep_enabled=True))
-    assert isinstance(net.lcne_layer, PAULASpikingLayer)
+    assert isinstance(net.connectome, PAULAConnectome)
+    for r_n in ("hidden_0", "readout", "acc_err", "lcne"):
+        assert r_n in net.connectome.slices
 
     sub = SymbolicAssemblyPAULASubstrate(8, h_sens=16, n_assemblies=24, k_asm=3, merge_dim=16, spiking_ei_stage2=True)
-    assert isinstance(sub.sym_layer, PAULASpikingLayer)
+    assert isinstance(sub.connectome, PAULAConnectome)
+    assert "sym" in sub.connectome.slices
 
     hip = PurePAULAHippocampalCircuit(32, k_est=4.0)
-    for attr in ("ca3_rev_layer", "ca3_fwd_layer", "ca3_auto_layer", "goal_det_layer", "obs_gaba_layer"):
-        assert isinstance(getattr(hip, attr), PAULASpikingLayer), f"hip.{attr} is not a PAULASpikingLayer"
+    assert isinstance(hip.connectome, PAULAConnectome)
+    for r_n in ("obs_gaba", "ca3_rev", "ca3_fwd", "ca3_auto", "goal_det"):
+        assert r_n in hip.connectome.slices
 
     cog = SpikingCognitivePAULACircuit(sub)
-    for attr in (
-        "phase_layer",
-        "wm_layer",
-        "coinc_layer",
-        "rel_layer_3",
-        "rel_layer_6",
-        "acc_pos_layer_3",
-        "acc_neg_layer_3",
-        "acc_pos_layer_6",
-        "acc_neg_layer_6",
-        "pfc_layer",
-    ):
-        assert isinstance(getattr(cog, attr), PAULASpikingLayer), f"cog.{attr} is not a PAULASpikingLayer"
+    assert isinstance(cog.connectome, PAULAConnectome)
+    for r_n in ("phase", "wm", "coinc", "rel_3", "acc_pos_3", "acc_neg_3", "rel_6", "acc_pos_6", "acc_neg_6", "pfc"):
+        assert r_n in cog.connectome.slices
 
 
 def test_step_tick_vanilla_parity_all_plasticity_modes():
@@ -2885,6 +2893,248 @@ def test_step_tick_vanilla_parity_all_plasticity_modes():
 
     # 6. Square layer (in_dim == out_dim == 2) disambiguates per-input mod_in
     _run_parity(in_dim=2, out_dim=2, delays=[1, 2], mode="reward_hebb", init_w_val=1.2, mod_scale_stress=0.3, mod_scale_reward=1.0)
+
+
+def test_paula_connectome_parity_with_neuron_network_and_rust():
+    """Verify closed-loop 3-neuron PAULAConnectome matches NeuronNetwork, Rust NetworkCore, and Lean 4 oracle (< 1e-5)."""
+    import json
+    import subprocess
+    from pathlib import Path
+    import torch
+    import neuron._rust_bridge as rb
+    from neuron.network import NeuronNetwork
+    from neuron.neuron import Neuron, NeuronParameters
+    from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
+
+    w_init = [[1.5, 0.8], [1.4, 1.0], [1.6, 1.0]]
+    uo_info = [4.0, 4.0, 3.5]
+    uo_mod = [[0.2, 0.3], [0.1, 0.4], [0.0, 0.2]]
+    fields = ("S", "O", "F_avg", "M0", "M1", "r", "b", "t_ref", "w0", "w1")
+
+    def _build_ref_sim(use_rust: bool, eta_retro: float) -> tuple[NeuronNetwork, list[Neuron]]:
+        if use_rust:
+            os.environ.pop("PAULA_DISABLE_RUST", None)
+        else:
+            os.environ["PAULA_DISABLE_RUST"] = "1"
+        rb._RUST_CHECKED = False
+        rb._RUST_MODULE = None
+
+        neurons: list[Neuron] = []
+        for nid in range(3):
+            params = NeuronParameters(
+                delta_decay=0.95,
+                beta_avg=0.99,
+                eta_post=0.01,
+                eta_retro=eta_retro,
+                lr_error=0.05,
+                rh_decay=0.1,
+                nm_plasticity_kappa=0.5,
+                weight_decay_tau=0.0,
+                weight_baseline=0.5,
+                c=5,
+                lambda_param=5.0,
+                p=1.0,
+                r_base=1.0,
+                b_base=1.2,
+                gamma=np.array([0.9, 0.95], dtype=np.float64),
+                w_r=np.array([-0.1, 0.05], dtype=np.float64),
+                w_b=np.array([-0.1, 0.05], dtype=np.float64),
+                w_tref=np.array([-5.0, 5.0], dtype=np.float64),
+                num_inputs=2,
+                num_neuromodulators=2,
+                plasticity_mode="reward_hebb",
+                w_min=-100.0,
+                w_max=100.0,
+            )
+            nu = Neuron(neuron_id=0, params=params, log_level="CRITICAL")
+            nu.id = nid
+            nu.lower_t_ref_bound = 5.0
+            nu.upper_t_ref_bound = 15.0
+            nu.t_ref = 15.0
+            nu.t_last_fire = -1_000_000.0
+            for sid, d_v, ad in ((0, 1, [0.2, 0.3]), (1, 2, [0.4, 0.1])):
+                nu.add_synapse(sid, distance_to_hillock=d_v)
+                nu.postsynaptic_points[sid].u_i.info = w_init[nid][sid]
+                nu.postsynaptic_points[sid].u_i.plast = 0.0
+                nu.postsynaptic_points[sid].u_i.adapt = np.array(ad, dtype=np.float64)
+            if eta_retro == 0.0:
+                nu._ablation.add("retrograde_disabled")
+            nu.add_axon_terminal(0, distance_from_hillock=1)
+            nu.presynaptic_points[0].u_o.info = uo_info[nid]
+            nu.presynaptic_points[0].u_o.mod = np.array(uo_mod[nid], dtype=np.float64)
+            neurons.append(nu)
+
+        sim = NeuronNetwork(num_neurons=3, synapses_per_neuron=2, record_history=False)
+        sim.network.neurons = {nid: neurons[nid] for nid in range(3)}
+        sim.network.connections = [(0, 0, 1, 0), (1, 0, 2, 0), (2, 0, 0, 1)]
+        sim.network.optimize_runtime_connections()
+        sim.network._topo_version = getattr(sim.network, "_topo_version", 0) + 1
+        if use_rust:
+            sim._ensure_rust_engine()
+            assert getattr(sim, "_rust_engine", None) is not None, "Rust engine did not activate"
+        return sim, neurons
+
+    def _build_paula_connectome(eta_retro: float) -> PAULAConnectome:
+        cfg = PAULASpikingConfig(
+            delta_decay=0.95,
+            beta_avg=0.99,
+            eta_post=0.01,
+            eta_retro=eta_retro,
+            lr_error=0.05,
+            rh_decay=0.1,
+            nm_plasticity_kappa=0.5,
+            weight_decay_tau=0.0,
+            weight_baseline=0.5,
+            c=5,
+            lambda_param=5.0,
+            p=1.0,
+            r_base=1.0,
+            b_base=1.2,
+            gamma=(0.9, 0.95),
+            w_r=(-0.1, 0.05),
+            w_b=(-0.1, 0.05),
+            w_tref=(-5.0, 5.0),
+            w_min=-100.0,
+            w_max=100.0,
+            plasticity_mode="reward_hebb",
+            max_delay=4,
+            use_rust_kernel=False,
+        )
+        conn = PAULAConnectome([("n0", 1, cfg), ("n1", 1, cfg), ("n2", 1, cfg)], max_syns=2, nm_internal=1.0)
+        conn.set_tref_bounds(5.0, 15.0)
+        for nid in range(3):
+            conn.add_synapse(nid, 0, distance_to_hillock=1, u_info=w_init[nid][0], u_adapt=(0.2, 0.3))
+            conn.add_synapse(nid, 1, distance_to_hillock=2, u_info=w_init[nid][1], u_adapt=(0.4, 0.1))
+            conn.add_terminal(nid, 0, u_o_info=uo_info[nid], u_o_mod=(uo_mod[nid][0], uo_mod[nid][1]), distance_from_hillock=1)
+        conn.add_edge(0, 0, 1, 0, delay=1)
+        conn.add_edge(1, 0, 2, 0, delay=1)
+        conn.add_edge(2, 0, 0, 1, delay=1)
+        return conn
+
+    # 1. Exact 3-neuron closed-loop rollout (retrograde disabled) vs Python, Rust, and Lean 4 oracle
+    sim_py, n_py = _build_ref_sim(use_rust=False, eta_retro=0.0)
+    sim_rs, n_rs = _build_ref_sim(use_rust=True, eta_retro=0.0)
+    conn = _build_paula_connectome(eta_retro=0.0)
+
+    oracle_bin = Path("/Users/arterialist/Projects/agi-research/paula-formal/.lake/build/bin/paula-oracle")
+    lean_trace = json.loads(subprocess.check_output([str(oracle_bin)], text=True))["connectome_3n_closed_loop"] if oracle_bin.exists() else None
+
+    spk_counts = [0, 0, 0]
+    for t in range(30):
+        drive = 2.0 if (t % 2 == 0) else 0.0
+        sim_py.set_external_input(0, 0, drive, None)
+        sim_rs.set_external_input(0, 0, drive, None)
+        sim_py.run_tick()
+        sim_rs.run_tick()
+        conn.step_tick_vanilla(t, [(0, 0, drive)] if drive > 0.0 else [], dt=1.0, enable_retrograde=False)
+
+        for nid in range(3):
+            spk_counts[nid] += int(conn.O[nid].item() > 0.0)
+            row_c = {
+                "S": float(conn.S[nid].item()),
+                "O": float(conn.O[nid].item()),
+                "F_avg": float(conn.F_avg[nid].item()),
+                "M0": float(conn.M_vector[nid, 0].item()),
+                "M1": float(conn.M_vector[nid, 1].item()),
+                "r": float(conn.r[nid].item()),
+                "b": float(conn.b[nid].item()),
+                "t_ref": float(conn.t_ref[nid].item()),
+                "w0": float(conn.u_i_info[nid, 0].item()),
+                "w1": float(conn.u_i_info[nid, 1].item()),
+            }
+            for ref_name, n_ref in (("Python NeuronNetwork", n_py[nid]), ("Rust NetworkCore", n_rs[nid])):
+                ref_d = {
+                    "S": float(n_ref.S),
+                    "O": float(n_ref.O),
+                    "F_avg": float(n_ref.F_avg),
+                    "M0": float(n_ref.M_vector[0]),
+                    "M1": float(n_ref.M_vector[1]),
+                    "r": float(n_ref.r),
+                    "b": float(n_ref.b),
+                    "t_ref": float(n_ref.t_ref),
+                    "w0": float(n_ref.postsynaptic_points[0].u_i.info),
+                    "w1": float(n_ref.postsynaptic_points[1].u_i.info),
+                }
+                for f in fields:
+                    assert abs(row_c[f] - ref_d[f]) < 1e-5, f"{ref_name} t={t} n={nid} {f}: {row_c[f]} vs {ref_d[f]}"
+            if lean_trace is not None:
+                for f in fields:
+                    assert abs(row_c[f] - lean_trace[t][nid][f]) < 1e-5, f"Lean t={t} n={nid} {f}"
+
+    assert all(sc >= 3 for sc in spk_counts), f"Expected all 3 loop neurons to fire persistently, got {spk_counts}"
+
+    # 2. Closed-loop retrograde plasticity parity (eta_retro=0.01) vs NeuronNetwork
+    sim_ret, n_ret = _build_ref_sim(use_rust=False, eta_retro=0.01)
+    conn_ret = _build_paula_connectome(eta_retro=0.01)
+    for t in range(30):
+        drive = 2.0 if (t % 2 == 0) else 0.0
+        sim_ret.set_external_input(0, 0, drive, None)
+        sim_ret.run_tick()
+        conn_ret.step_tick_vanilla(t, [(0, 0, drive)] if drive > 0.0 else [], dt=1.0, enable_retrograde=True)
+        for nid in range(3):
+            assert abs(float(conn_ret.S[nid].item()) - float(n_ret[nid].S)) < 1e-5
+            assert abs(conn_ret.u_o_info[nid] - float(n_ret[nid].presynaptic_points[0].u_o.info)) < 1e-5
+            assert np.max(np.abs(np.array(conn_ret.u_o_mod[nid]) - n_ret[nid].presynaptic_points[0].u_o.mod)) < 1e-5
+    assert abs(conn_ret.u_o_info[0] - uo_info[0]) > 1e-3, "Retrograde learning must update presynaptic u_o.info"
+
+
+def test_unified_connectome_cortico_hippocampal_and_isolation():
+    """Verify fused Cortico-Hippocampal PAULAConnectome runs on one clock with binary spikes & synaptic isolation."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import (
+        PAULAConnectome,
+        PAULASpikingConfig,
+        PurePAULAHippocampalCircuit,
+        SymbolicAssemblyPAULASubstrate,
+    )
+
+    rng = np.random.default_rng(191)
+    A, k = 32, 4
+    sub = SymbolicAssemblyPAULASubstrate(
+        12, h_sens=24, n_assemblies=A, k_asm=k, spiking_ei_stage2=True, flat_sdr=True, seed=191
+    )
+    hip = PurePAULAHippocampalCircuit(A, k_est=k, seed=191)
+    P = torch.zeros((4, A), dtype=torch.float32)
+    for i in range(4):
+        P[i, rng.choice(A, size=k, replace=False)] = 1.0
+    hip.learn_transitions([P[i : i + 1].repeat(16, 1) for i in range(3)], [P[i + 1 : i + 2].repeat(16, 1) for i in range(3)], epochs=35)
+    hip.attach_stage2_substrate(sub)
+
+    assert "sym" in hip.connectome.slices and "ca3_fwd" in hip.connectome.slices and "goal_det" in hip.connectome.slices
+    out = hip.run_spiking_plan(P[0:1], P[3:4], T_rev=16, T_plan=48)
+    for key in ("O_rev_seq", "O_plan_seq", "O_gdet_seq"):
+        assert torch.all((out[key] == 0.0) | (out[key] == 1.0)), f"{key} must be strictly binary {{0, 1}}"
+    assert float(out["goal_spikes"].item()) > 0.0
+
+    # Synaptic isolation invariant: an unconnected region must receive 0 spikes regardless of activity elsewhere
+    iso_cfg = PAULASpikingConfig(lambda_param=3.0, r_base=0.4, b_base=0.6, c=2, max_delay=0, use_rust_kernel=False)
+    iso_conn = PAULAConnectome([("src", 8, iso_cfg), ("isolated", 8, iso_cfg)], seed=191)
+    st = iso_conn.init_state(4)
+    I_ext = torch.zeros((4, iso_conn.N), dtype=torch.float32)
+    I_ext[:, iso_conn.slices["src"]] = 2.0
+    iso_tot = 0.0
+    for t in range(20):
+        o_t = iso_conn.step_tick(st, t, I_ext=I_ext)
+        iso_tot += float(o_t[:, iso_conn.slices["isolated"]].sum().item())
+    assert iso_tot == 0.0, f"Unconnected region leaked {iso_tot} spikes without synaptic edges"
+
+    # Dale's Law invariant: silent presynaptic neurons in a center_f_avg region must NEVER turn W_inh excitatory
+    dale_conn = PAULAConnectome([("inh_src", 8, iso_cfg), ("dst", 8, iso_cfg)], seed=191)
+    sl_isrc = dale_conn.slices["inh_src"]
+    sl_idst = dale_conn.slices["dst"]
+    dale_conn.use_z_trace[sl_isrc] = True
+    dale_conn.center_f_avg[sl_isrc] = True
+    dale_conn.F_avg[sl_isrc] = 0.25
+    dale_conn.connect_regions("inh_src", "dst", 2.0 * torch.eye(8, dtype=torch.float32), kind="inh")
+    st_d = dale_conn.init_state(2)
+    I_ext_d = torch.zeros((2, dale_conn.N), dtype=torch.float32)
+    I_ext_d[:, sl_isrc.start] = 2.0  # only neuron 0 fires; neurons 1..7 remain silent
+    for t in range(10):
+        dale_conn.step_tick(st_d, t, I_ext=I_ext_d)
+        assert float(st_d["S"][:, sl_idst].max().item()) <= 0.0, (
+            "Silent center_f_avg presynaptic neurons leaked positive excitation through W_inh"
+        )
+
 
 
 

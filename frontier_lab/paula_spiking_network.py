@@ -1826,6 +1826,872 @@ class PAULASpikingLayer:
         self._hlop_active = self._hlop_used > 0
 
 
+class PAULAConnectome:
+    """Single Unified N-Neuron PAULA Connectome on ONE Global Clock.
+
+    Every brain region ("sensory", "hidden", "readout", "acc_err", "lcne",
+    "sym", "obs_gaba", "ca3_rev", "ca3_fwd", "ca3_auto", "goal_det",
+    "phase", "wm", "coinc", "rel", "acc_pos", "acc_neg", "pfc") is an
+    anatomical index slice `self.slices[name]` inside ONE flat vector state
+    and ONE connectivity graph advancing synchronously on one discrete clock.
+
+    Supports:
+      1. Exact Multi-Neuron Closed-Loop Vanilla Mode (`step_tick_vanilla`) matching
+         Lean 4 `Paula.Connectome.stepConnectome`, Python `NeuronNetwork`, and
+         compiled Rust `NetworkCore` across axonal delays, dendritic delays,
+         neuromodulatory `u_o.mod -> u_i.adapt -> M_vector`, passive weight
+         decay, retrograde updates, and all 3 postsynaptic plasticity modes.
+      2. Batched Unified Connectome Simulation (`init_state`, `step_tick`) with
+         anatomical slice routing via `(W_exc, W_inh, W_apical, W_mod)`, PV
+         shunting inhibition per region, SFA, Larkum BAC apical gating, and
+         neuromodulatory `M_vector` coupling without inter-layer Python glue.
+    """
+
+    _PLASTICITY_ID = {
+        "legacy_multiplicative": 0,
+        "error_correcting": 1,
+        "reward_hebb": 2,
+    }
+
+    def __init__(
+        self,
+        regions: Sequence[Tuple[str, int, PAULASpikingConfig]],
+        *,
+        max_syns: int = 0,
+        wheel_size: int = 64,
+        nm_internal: float = 1.0,
+        seed: int = 11,
+        device: Optional[torch.device] = None,
+    ):
+        self.device = device if device is not None else torch.device("cpu")
+        self.seed = int(seed)
+        self.wheel_size = max(8, int(wheel_size))
+        self.max_syns = max(0, int(max_syns))
+        self.slices: Dict[str, slice] = {}
+        self.region_names: List[str] = []
+        self.region_cfgs: Dict[str, PAULASpikingConfig] = {}
+        self.kwta_regions: Dict[str, int] = {}
+
+        n_tot = 0
+        for rname, rsize, _ in regions:
+            rs = int(rsize)
+            self.slices[rname] = slice(n_tot, n_tot + rs)
+            self.region_names.append(rname)
+            n_tot += rs
+        self.N = int(n_tot)
+        self.R = len(regions)
+
+        def _f(val: float) -> torch.Tensor:
+            return torch.full((self.N,), float(val), dtype=torch.float32, device=self.device)
+
+        # Flat per-neuron PAULA Model-H & plasticity parameters across 0..N-1
+        self.lambda_param = _f(5.0)
+        self.inv_lambda = _f(0.2)
+        self.r_base = _f(0.5)
+        self.b_base = _f(1.2)
+        self.c = torch.full((self.N,), 3, dtype=torch.long, device=self.device)
+        self.p = _f(1.0)
+        self.delta_decay = _f(0.95)
+        self.beta_avg = _f(0.99)
+        self.gamma = torch.full((self.N, 2), 0.90, dtype=torch.float32, device=self.device)
+        self.w_r = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        self.w_b = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        self.w_tref = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        self.eta_post = _f(0.01)
+        self.eta_retro = _f(0.0)
+        self.lr_error = _f(0.05)
+        self.rh_decay = _f(0.05)
+        self.nm_plasticity_kappa = _f(1.0)
+        self.nm_internal = _f(nm_internal)
+        self.nm_reward_index = torch.ones((self.N,), dtype=torch.long, device=self.device)
+        self.nm_stress_index = torch.zeros((self.N,), dtype=torch.long, device=self.device)
+        self.weight_decay_tau = _f(0.0)
+        self.weight_baseline = _f(1.0)
+        self.w_min = _f(-100.0)
+        self.w_max = _f(100.0)
+        self.plasticity_mode_id = torch.full((self.N,), 2, dtype=torch.long, device=self.device)
+        self.lower_t_ref_bound = _f(5.0)
+        self.upper_t_ref_bound = _f(15.0)
+
+        # Opt-in unified connectome biophysical parameters per neuron
+        self.homeostatic_r = torch.zeros((self.N,), dtype=torch.bool, device=self.device)
+        self.f_target = _f(0.10)
+        self.k_homeo = _f(1.5)
+        self.sfa_enabled = torch.zeros((self.N,), dtype=torch.bool, device=self.device)
+        self.sfa_inc = _f(0.0)
+        self.sfa_decay = _f(0.90)
+        self.sfa_base_scale = _f(1.0)
+        self.sfa_mod_gain = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        self.ei_shunting = torch.zeros((self.N,), dtype=torch.bool, device=self.device)
+        self.g_shunt = _f(0.0)
+        self.beta_inh = _f(0.0)
+        self.w_lat_inh = _f(0.0)
+
+        self.z_decay = _f(0.0)
+        self.use_z_trace = torch.zeros((self.N,), dtype=torch.bool, device=self.device)
+        self.center_f_avg = torch.zeros((self.N,), dtype=torch.bool, device=self.device)
+        self.apical_decay = _f(0.96)
+        self.apical_mod_gain = _f(0.0)
+        self.clamp_min_s = _f(0.0)
+        self.clamp_max_s = _f(1000.0)
+
+        self.region_ids = torch.zeros((self.N,), dtype=torch.long, device=self.device)
+        self._region_onehot = torch.zeros((self.N, max(1, self.R)), dtype=torch.float32, device=self.device)
+        self._region_sizes = torch.ones((max(1, self.R),), dtype=torch.float32, device=self.device)
+        self._region_beta_inh = torch.zeros((max(1, self.R),), dtype=torch.float32, device=self.device)
+
+        for r_idx, (rname, rsize, cfg) in enumerate(regions):
+            sl = self.slices[rname]
+            self.region_cfgs[rname] = cfg
+            self.region_ids[sl] = r_idx
+            self._region_onehot[sl, r_idx] = 1.0
+            self._region_sizes[r_idx] = float(max(1, int(rsize)))
+            self._region_beta_inh[r_idx] = float(cfg.beta_inh)
+
+            self.lambda_param[sl] = float(cfg.lambda_param)
+            self.inv_lambda[sl] = 1.0 / max(1e-6, float(cfg.lambda_param))
+            self.r_base[sl] = float(cfg.r_base)
+            self.b_base[sl] = float(cfg.b_base)
+            self.c[sl] = int(cfg.c)
+            self.p[sl] = float(cfg.p)
+            self.delta_decay[sl] = float(cfg.delta_decay)
+            self.beta_avg[sl] = float(cfg.beta_avg)
+            self.gamma[sl] = torch.tensor(cfg.gamma, dtype=torch.float32, device=self.device)
+            self.w_r[sl] = torch.tensor(cfg.w_r, dtype=torch.float32, device=self.device)
+            self.w_b[sl] = torch.tensor(cfg.w_b, dtype=torch.float32, device=self.device)
+            self.w_tref[sl] = torch.tensor(cfg.w_tref, dtype=torch.float32, device=self.device)
+            self.eta_post[sl] = float(cfg.eta_post)
+            self.eta_retro[sl] = float(cfg.eta_retro)
+            self.lr_error[sl] = float(cfg.lr_error)
+            self.rh_decay[sl] = float(cfg.rh_decay)
+            self.nm_plasticity_kappa[sl] = float(cfg.nm_plasticity_kappa)
+            self.nm_reward_index[sl] = int(cfg.nm_reward_index)
+            self.nm_stress_index[sl] = int(cfg.nm_stress_index)
+            self.weight_decay_tau[sl] = float(cfg.weight_decay_tau)
+            self.weight_baseline[sl] = float(cfg.weight_baseline)
+            self.w_min[sl] = float(cfg.w_min)
+            self.w_max[sl] = float(cfg.w_max)
+            self.plasticity_mode_id[sl] = self._PLASTICITY_ID.get(cfg.plasticity_mode, 2)
+            self.lower_t_ref_bound[sl] = float(2 * int(cfg.c))
+            self.upper_t_ref_bound[sl] = float(3 * int(cfg.c))
+
+            self.homeostatic_r[sl] = bool(cfg.homeostatic_r)
+            self.f_target[sl] = float(cfg.f_target)
+            self.k_homeo[sl] = float(cfg.k_homeo)
+            self.sfa_enabled[sl] = bool(cfg.sfa_enabled)
+            self.sfa_inc[sl] = float(cfg.sfa_inc)
+            self.sfa_decay[sl] = float(cfg.sfa_decay)
+            self.ei_shunting[sl] = bool(cfg.ei_shunting)
+            self.g_shunt[sl] = float(cfg.g_shunt)
+            self.beta_inh[sl] = float(cfg.beta_inh)
+            self.w_lat_inh[sl] = float(cfg.w_lat_inh)
+
+        # Unified synaptic graph for batched regional simulation [N, N]
+        self._intra_region_mask = (self.region_ids.unsqueeze(1) == self.region_ids.unsqueeze(0)).to(torch.float32)
+        self._inter_region_mask = 1.0 - self._intra_region_mask
+        self.W_exc = torch.zeros((self.N, self.N), dtype=torch.float32, device=self.device)
+        self.W_inh = torch.zeros((self.N, self.N), dtype=torch.float32, device=self.device)
+        self.W_apical = torch.zeros((self.N, self.N), dtype=torch.float32, device=self.device)
+        self.W_mod = torch.zeros((self.N, self.N, 2), dtype=torch.float32, device=self.device)
+
+        # Per-neuron persistent firing rate baseline across ticks/batches
+        self.F_avg = torch.zeros((self.N,), dtype=torch.float32, device=self.device)
+
+        # Mode A (exact multi-neuron closed-loop vanilla PAULA) connectivity & state
+        smax = max(1, self.max_syns)
+        self.syn_present = torch.zeros((self.N, smax), dtype=torch.bool, device=self.device)
+        self.u_i_info = torch.zeros((self.N, smax), dtype=torch.float32, device=self.device)
+        self.u_i_plast = torch.zeros((self.N, smax), dtype=torch.float32, device=self.device)
+        self.u_i_adapt = torch.zeros((self.N, smax, 2), dtype=torch.float32, device=self.device)
+        self.syn_distance = torch.zeros((self.N, smax), dtype=torch.long, device=self.device)
+        self.syn_decay_pow = torch.ones((self.N, smax), dtype=torch.float32, device=self.device)
+        self.syn_src_term = torch.full((self.N, smax), -1, dtype=torch.long, device=self.device)
+
+        self.buf_info = torch.zeros((self.N, smax), dtype=torch.float32, device=self.device)
+        self.buf_plast = torch.zeros((self.N, smax), dtype=torch.float32, device=self.device)
+        self.buf_mod = torch.zeros((self.N, smax, 2), dtype=torch.float32, device=self.device)
+        self.ext_mod_flag = torch.zeros((self.N, smax), dtype=torch.bool, device=self.device)
+
+        self.term_owner: List[int] = []
+        self.u_o_info: List[float] = []
+        self.u_o_mod: List[List[float]] = []
+        self.term_distance: List[int] = []
+        self._term_map: Dict[Tuple[int, int], int] = {}
+        self.edges_by_src: List[List[Tuple[int, int, int, int]]] = [[] for _ in range(self.N)]
+
+        self._ring_len = 64
+        self._cog_spec: Optional[Dict[str, Any]] = None
+        self.reset_vanilla_state()
+
+    def set_tref_bounds(self, lower: float, upper: float, region: Optional[str] = None) -> None:
+        idx = slice(None) if region is None else self.slices[region]
+        self.lower_t_ref_bound[idx] = float(lower)
+        self.upper_t_ref_bound[idx] = float(upper)
+        self.t_ref[idx] = float(upper)
+
+    def reset_vanilla_state(self) -> None:
+        self.S = torch.zeros((self.N,), dtype=torch.float32, device=self.device)
+        self.O = torch.zeros((self.N,), dtype=torch.float32, device=self.device)
+        self.t_last_fire = torch.full((self.N,), -1_000_000.0, dtype=torch.float32, device=self.device)
+        self.F_avg = torch.zeros((self.N,), dtype=torch.float32, device=self.device)
+        self.M_vector = torch.zeros((self.N, 2), dtype=torch.float32, device=self.device)
+        self.r = self.r_base.clone()
+        self.b = self.b_base.clone()
+        self.t_ref = self.upper_t_ref_bound.clone()
+        self.hillock_ring = torch.zeros((self.N, self._ring_len), dtype=torch.float32, device=self.device)
+        self.pre_wheel: List[List[Tuple[int, int, float, int, int]]] = [[] for _ in range(self.wheel_size)]
+        self.retro_wheel: List[List[Tuple[int, float, float, float]]] = [[] for _ in range(self.wheel_size)]
+
+    def add_synapse(
+        self,
+        nid: int,
+        sid: int,
+        *,
+        distance_to_hillock: int = 1,
+        u_info: float = 1.0,
+        u_plast: float = 0.0,
+        u_adapt: Tuple[float, float] = (0.2, 0.3),
+    ) -> None:
+        ni, si = int(nid), int(sid)
+        self.syn_present[ni, si] = True
+        self.u_i_info[ni, si] = float(u_info)
+        self.u_i_plast[ni, si] = float(u_plast)
+        self.u_i_adapt[ni, si, 0] = float(u_adapt[0])
+        self.u_i_adapt[ni, si, 1] = float(u_adapt[1])
+        d_int = max(0, int(distance_to_hillock))
+        self.syn_distance[ni, si] = d_int
+        self.syn_decay_pow[ni, si] = float(self.delta_decay[ni].item()) ** float(d_int)
+
+    def add_terminal(
+        self,
+        src_nid: int,
+        term_id: int = 0,
+        *,
+        u_o_info: float = 1.0,
+        u_o_mod: Tuple[float, float] = (0.0, 0.0),
+        distance_from_hillock: int = 1,
+    ) -> int:
+        tf = len(self.term_owner)
+        self.term_owner.append(int(src_nid))
+        self.u_o_info.append(float(u_o_info))
+        self.u_o_mod.append([float(u_o_mod[0]), float(u_o_mod[1])])
+        self.term_distance.append(max(1, int(distance_from_hillock)))
+        self._term_map[(int(src_nid), int(term_id))] = tf
+        return tf
+
+    def add_edge(
+        self,
+        src_nid: int,
+        term_id: int,
+        dst_nid: int,
+        dst_syn: int,
+        *,
+        delay: int = 1,
+    ) -> None:
+        tf = self._term_map[(int(src_nid), int(term_id))]
+        d_val = max(1, int(delay))
+        self.syn_src_term[int(dst_nid), int(dst_syn)] = tf
+        # Tuple stored per source neuron: (term_flat, dst_nid, dst_syn, delay)
+        self.edges_by_src[int(src_nid)].append((tf, int(dst_nid), int(dst_syn), d_val))
+
+    @torch.no_grad()
+    def step_tick_vanilla(
+        self,
+        current_tick: int,
+        ext_spikes: Optional[Sequence[Tuple[Any, ...]]] = None,
+        *,
+        dt: float = 1.0,
+        enable_retrograde: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Advance entire N-neuron closed-loop PAULA connectome on ONE global clock.
+
+        100% mathematically equivalent to Lean 4 `Paula.Connectome.stepConnectome`,
+        Python `NeuronNetwork.run_tick`, and compiled Rust `NetworkCore.step_tick`.
+        """
+        tick = int(current_tick)
+        slot = tick % self.wheel_size
+        arr_pre = self.pre_wheel[slot]
+        arr_retro = self.retro_wheel[slot]
+        self.pre_wheel[slot] = []
+        self.retro_wheel[slot] = []
+
+        # 1. Process arrived retrograde events on presynaptic terminals
+        for tf, err_info, err_m0, err_m1 in arr_retro:
+            owner = self.term_owner[tf]
+            eta_r = float(self.eta_retro[owner].item())
+            if eta_r > 0.0:
+                self.u_o_info[tf] = float(max(-100.0, min(100.0, self.u_o_info[tf] + eta_r * err_info)))
+                self.u_o_mod[tf][0] = float(max(-2.0, min(2.0, self.u_o_mod[tf][0] + eta_r * err_m0)))
+                self.u_o_mod[tf][1] = float(max(-2.0, min(2.0, self.u_o_mod[tf][1] + eta_r * err_m1)))
+
+        # 2. Gather external sensory inputs and arrived axonal presynaptic spikes into synapse buffers
+        self.buf_info.zero_()
+        self.buf_plast.zero_()
+        self.buf_mod.zero_()
+        self.ext_mod_flag.zero_()
+
+        if ext_spikes is not None:
+            for item in ext_spikes:
+                ni, si = int(item[0]), int(item[1])
+                self.buf_info[ni, si] = float(item[2])
+                if len(item) >= 5:
+                    m0, m1 = float(item[3]), float(item[4])
+                    if abs(m0) > 0.0 or abs(m1) > 0.0:
+                        self.buf_mod[ni, si, 0] = m0
+                        self.buf_mod[ni, si, 1] = m1
+                        self.ext_mod_flag[ni, si] = True
+
+        for tf, ev_info, dst_n, dst_s in arr_pre:
+            if self.syn_present[dst_n, dst_s]:
+                self.buf_info[dst_n, dst_s] += float(ev_info)
+                um = self.u_o_mod[tf]
+                self.buf_mod[dst_n, dst_s, 0] += float(um[0])
+                self.buf_mod[dst_n, dst_s, 1] += float(um[1])
+
+        # 3. Section 5.A: Neuromodulation, F_avg, dynamic r / b / t_ref across all N neurons
+        mod_scale = torch.where(
+            self.ext_mod_flag,
+            torch.ones_like(self.buf_info),
+            self.nm_internal.unsqueeze(1),
+        )
+        total_adapt = (
+            self.buf_mod * mod_scale.unsqueeze(2) * self.u_i_adapt * self.syn_present.unsqueeze(2).to(torch.float32)
+        ).sum(dim=1)
+        self.M_vector = self.gamma * self.M_vector + (1.0 - self.gamma) * total_adapt
+        self.F_avg = self.beta_avg * self.F_avg + (1.0 - self.beta_avg) * self.O
+
+        self.r = self.r_base + (self.M_vector * self.w_r).sum(dim=1)
+        self.b = self.b_base + (self.M_vector * self.w_b).sum(dim=1)
+        norm_f = torch.clamp(self.F_avg * self.c.to(torch.float32), 0.0, 1.0)
+        t_ref_homeo = self.upper_t_ref_bound - (self.upper_t_ref_bound - self.lower_t_ref_bound) * norm_f
+        self.t_ref = torch.clamp(
+            t_ref_homeo + (self.M_vector * self.w_tref).sum(dim=1),
+            self.lower_t_ref_bound,
+            self.upper_t_ref_bound,
+        )
+
+        # 4. Section 5.B & 5.C: Dendritic delay propagation & hillock integration
+        active_syn = (self.buf_info > 0.0) & self.syn_present
+        V_local = torch.where(
+            active_syn,
+            self.buf_info * (self.u_i_info + self.u_i_plast),
+            torch.zeros_like(self.buf_info),
+        )
+        if bool(active_syn.any().item()):
+            arr_slots = (tick + self.syn_distance) % self._ring_len
+            self.hillock_ring.scatter_add_(1, arr_slots, V_local * self.syn_decay_pow)
+
+        cur_rslot = tick % self._ring_len
+        I_t = self.hillock_ring[:, cur_rslot].clone()
+        self.hillock_ring[:, cur_rslot].zero_()
+
+        # 5. Section 5.D: Somatic Model-H update & firing
+        dS = (float(dt) * self.inv_lambda) * (-self.S + I_t)
+        S_pre = torch.clamp(self.S + dS, -1000.0, 1000.0)
+        dt_fire = float(tick) - self.t_last_fire
+        c_f = self.c.to(torch.float32)
+        active_th = torch.where(dt_fire <= c_f, self.b, self.r)
+        active_th = torch.where(torch.abs(S_pre) < 0.005, self.r, active_th)
+        will_fire = (S_pre >= active_th) & (dt_fire >= c_f)
+
+        self.O = torch.where(will_fire, self.p, torch.zeros_like(S_pre))
+        self.S = torch.where(will_fire, torch.zeros_like(S_pre), S_pre)
+        self.t_last_fire = torch.where(will_fire, torch.full_like(self.t_last_fire, float(tick)), self.t_last_fire)
+
+        # 6. Passive weight decay & Section 5.E postsynaptic + retrograde plasticity
+        wd_mask = self.weight_decay_tau > 0.0
+        if bool(wd_mask.any().item()):
+            rate_wd = torch.where(wd_mask, 1.0 / torch.clamp(self.weight_decay_tau, min=1e-6), torch.zeros_like(self.S))
+            upd_wd = -rate_wd.unsqueeze(1) * (self.u_i_info - self.weight_baseline.unsqueeze(1))
+            self.u_i_info = torch.where(self.syn_present, self.u_i_info + upd_wd, self.u_i_info)
+
+        if bool(active_syn.any().item()):
+            delta_t = float(tick) - self.t_last_fire
+            direction = torch.where(delta_t <= self.t_ref, torch.ones_like(delta_t), -torch.ones_like(delta_t))
+
+            mr = self.M_vector.gather(1, self.nm_reward_index.unsqueeze(1)).squeeze(1)
+            ms = self.M_vector.gather(1, self.nm_stress_index.unsqueeze(1)).squeeze(1)
+            nm = torch.where(
+                self.nm_plasticity_kappa != 0.0,
+                torch.clamp(1.0 + self.nm_plasticity_kappa * (mr - ms), min=0.0),
+                torch.ones_like(self.S),
+            )
+
+            e_info = self.buf_info - self.u_i_info
+            e_plast = self.buf_plast - self.u_i_plast
+            e_mag = torch.sqrt(e_info * e_info + e_plast * e_plast + (self.buf_mod * self.buf_mod).sum(dim=2))
+
+            du_ec = self.lr_error.unsqueeze(1) * (nm * direction).unsqueeze(1) * e_info
+            du_rh = self.eta_post.unsqueeze(1) * (
+                (nm * direction).unsqueeze(1) * self.buf_info - self.rh_decay.unsqueeze(1) * self.u_i_info
+            )
+            raw_leg = self.eta_post.unsqueeze(1) * direction.unsqueeze(1) * e_mag * self.u_i_info
+            ltp_b = torch.clamp(1.0 - self.u_i_info / 10.0, min=0.0)
+            du_leg = torch.where(raw_leg > 0.0, raw_leg * ltp_b, raw_leg) - (self.eta_post * 0.02).unsqueeze(1) * self.u_i_info
+
+            pm = self.plasticity_mode_id.unsqueeze(1)
+            du = torch.where(pm == 1, du_ec, torch.where(pm == 2, du_rh, du_leg))
+            has_lr = ((self.eta_post > 0.0) | ((self.plasticity_mode_id == 1) & (self.lr_error > 0.0))).unsqueeze(1)
+            new_w = torch.clamp(self.u_i_info + du, self.w_min.unsqueeze(1), self.w_max.unsqueeze(1))
+            self.u_i_info = torch.where(active_syn & has_lr, new_w, self.u_i_info)
+
+            if enable_retrograde:
+                nz_retro = torch.nonzero(active_syn & (self.syn_src_term >= 0), as_tuple=False)
+                if nz_retro.numel() > 0:
+                    for ni_t, si_t in nz_retro.tolist():
+                        tf = int(self.syn_src_term[ni_t, si_t].item())
+                        d_val = float(direction[ni_t].item())
+                        ei = float(e_info[ni_t, si_t].item()) * d_val
+                        em0 = float(self.buf_mod[ni_t, si_t, 0].item()) * d_val
+                        em1 = float(self.buf_mod[ni_t, si_t, 1].item()) * d_val
+                        tslot = (tick + 1) % self.wheel_size
+                        self.retro_wheel[tslot].append((tf, ei, em0, em1))
+
+        # 7. Emit axonal spike events along outgoing graph edges for neurons that fired at `tick`
+        fired_idx = torch.nonzero(will_fire, as_tuple=False).squeeze(1).tolist()
+        for src_n in fired_idx:
+            for tf, dst_n, dst_s, d_val in self.edges_by_src[src_n]:
+                tslot = (tick + d_val) % self.wheel_size
+                self.pre_wheel[tslot].append((tf, self.u_o_info[tf], dst_n, dst_s))
+
+        return self.S.clone(), self.O.clone()
+
+    # =========================================================================
+    # Mode B: Unified Batched Single-Clock Brain Graph Simulation
+    # =========================================================================
+    def connect_regions(
+        self,
+        src: str,
+        dst: str,
+        weight: torch.Tensor,
+        *,
+        kind: str = "exc",
+        mod_channel: int = 0,
+    ) -> None:
+        """Install directed synaptic projection W[src, dst] into the unified connectome."""
+        s0, s1 = self.slices[src], self.slices[dst]
+        w_d = weight.to(device=self.device, dtype=torch.float32)
+        if kind == "exc":
+            self.W_exc[s0, s1] = w_d
+        elif kind == "inh":
+            self.W_inh[s0, s1] = w_d
+        elif kind == "apical":
+            self.W_apical[s0, s1] = w_d
+        elif kind == "mod":
+            self.W_mod[s0, s1, int(mod_channel)] = w_d
+        else:
+            raise ValueError(f"Unknown projection kind: {kind}")
+
+    def set_region_k_wta(self, region: str, k: int) -> None:
+        if int(k) > 0:
+            self.kwta_regions[region] = int(k)
+        else:
+            self.kwta_regions.pop(region, None)
+
+    @torch.no_grad()
+    def init_state(self, batch_size: int) -> Dict[str, Any]:
+        """Allocate ONE flat batched connectome state dict spanning all 0..N-1 neurons."""
+        B = int(batch_size)
+        st: Dict[str, Any] = {
+            "S": torch.zeros((B, self.N), dtype=torch.float32, device=self.device),
+            "O": torch.zeros((B, self.N), dtype=torch.float32, device=self.device),
+            "t_last_fire": torch.full((B, self.N), -1e9, dtype=torch.float32, device=self.device),
+            "a_sfa": torch.zeros((B, self.N), dtype=torch.float32, device=self.device),
+            "z_syn": torch.zeros((B, self.N), dtype=torch.float32, device=self.device),
+            "V_apical": torch.zeros((B, self.N), dtype=torch.float32, device=self.device),
+            "M_vector": torch.zeros((B, self.N, 2), dtype=torch.float32, device=self.device),
+            "I_inh_region": torch.zeros((B, max(1, self.R)), dtype=torch.float32, device=self.device),
+        }
+        if self._cog_spec is not None:
+            K = int(self._cog_spec["K"])
+            A = int(self._cog_spec["A"])
+            sl_ph = self.slices["phase"]
+            st["z_syn"][:, sl_ph].view(B, 4)[:, 3] = 1.0
+            st["u_stp"] = torch.full((B, K, A), 0.10, dtype=torch.float32, device=self.device)
+            st["x_stp"] = torch.ones((B, K, A), dtype=torch.float32, device=self.device)
+            st["V_prox"] = torch.zeros((B, 1, A), dtype=torch.float32, device=self.device)
+            st["V_dist"] = torch.zeros((B, K, A), dtype=torch.float32, device=self.device)
+            st["d_ph_3"] = torch.zeros((B, 3), dtype=torch.float32, device=self.device)
+            st["ph_acc_3"] = torch.zeros((B, 3), dtype=torch.float32, device=self.device)
+            st["d_ph_6"] = torch.zeros((B, 6), dtype=torch.float32, device=self.device)
+            st["ph_acc_6"] = torch.zeros((B, 6), dtype=torch.float32, device=self.device)
+        return st
+
+    def configure_cognitive_microcircuit(
+        self,
+        *,
+        n_assemblies: int,
+        n_wm_slots: int,
+        k_pfc_pools: int,
+        pfc_pool_size: int,
+        calibrated_spiking: bool,
+        nmda_noise_floor: float,
+        rel_lat_inh: float,
+        scale_d: float,
+        p_cap: float,
+    ) -> None:
+        """Install cognitive regional projections & Stage-3 compartmental wiring directly inside PAULAConnectome."""
+        A = int(n_assemblies)
+        K = int(n_wm_slots)
+        K_p = int(k_pfc_pools)
+        P_sz = int(pfc_pool_size)
+
+        w_sh = torch.zeros((4, 4), dtype=torch.float32, device=self.device)
+        for p in range(4):
+            w_sh[p, (p + 1) % 4] = 1.0
+        rel_p3 = (
+            torch.tensor([1, 2, 2], dtype=torch.long, device=self.device),
+            torch.tensor([0, 0, 1], dtype=torch.long, device=self.device),
+        )
+        rel_p6 = (
+            torch.tensor([1, 2, 2, 3, 3, 3], dtype=torch.long, device=self.device),
+            torch.tensor([0, 0, 1, 0, 1, 2], dtype=torch.long, device=self.device),
+        )
+
+        # Wire PFC mutual attractor pools & ACC -> PFC neuromodulation inside connectome graph
+        w_pfc_exc = torch.zeros((K_p * P_sz, K_p * P_sz), dtype=torch.float32, device=self.device)
+        w_pfc_inh = torch.zeros((K_p * P_sz, K_p * P_sz), dtype=torch.float32, device=self.device)
+        for p1 in range(K_p):
+            for p2 in range(K_p):
+                s1 = slice(p1 * P_sz, (p1 + 1) * P_sz)
+                s2 = slice(p2 * P_sz, (p2 + 1) * P_sz)
+                if p1 == p2:
+                    w_pfc_exc[s1, s2] = 0.65 / float(max(1, P_sz))
+                else:
+                    w_pfc_inh[s1, s2] = 0.90 / float(max(1, P_sz))
+        self.connect_regions("pfc", "pfc", w_pfc_exc, kind="exc")
+        self.connect_regions("pfc", "pfc", w_pfc_inh, kind="inh")
+
+        # Continuous ACC -> PFC stress neuromodulation via W_mod[:, :, 0]
+        w_acc_mod = 2.60 if calibrated_spiking else 2.20
+        for r_acc, n_acc in (("acc_pos_3", 3), ("acc_neg_3", 3), ("acc_pos_6", 6), ("acc_neg_6", 6)):
+            if r_acc in self.slices:
+                self.connect_regions(
+                    r_acc,
+                    "pfc",
+                    torch.full((n_acc, K_p * P_sz), w_acc_mod, dtype=torch.float32, device=self.device),
+                    kind="mod",
+                    mod_channel=0,
+                )
+
+        # Wire intra-relational lateral inhibition inside rel_3 / rel_6
+        for r_rel, n_r in (("rel_3", 3), ("rel_6", 6)):
+            if r_rel in self.slices and bool(calibrated_spiking):
+                w_ri = float(rel_lat_inh) * (1.0 - torch.eye(n_r, dtype=torch.float32, device=self.device))
+                self.connect_regions(r_rel, r_rel, w_ri, kind="inh")
+
+        # Configure PFC neuromodulatory SFA sensitivity & threshold gain
+        sl_pfc = self.slices["pfc"]
+        self.gamma[sl_pfc] = torch.tensor([0.94, 0.94], dtype=torch.float32, device=self.device)
+        self.sfa_base_scale[sl_pfc] = 0.20
+        self.sfa_mod_gain[sl_pfc, 0] = 2.40
+        self.w_r[sl_pfc, 0] = -0.12
+        self.w_b[sl_pfc, 0] = -0.12
+        self.clamp_max_s[sl_pfc] = 4.0
+
+        self._cog_spec = {
+            "A": A,
+            "K": K,
+            "K_p": K_p,
+            "P_sz": P_sz,
+            "W_phase_shift": w_sh,
+            "rel_p3": rel_p3,
+            "rel_p6": rel_p6,
+            "calibrated_spiking": bool(calibrated_spiking),
+            "nmda_noise_floor": float(nmda_noise_floor),
+            "rel_lat_inh": float(rel_lat_inh),
+            "scale_d": float(scale_d),
+            "p_cap": float(p_cap),
+        }
+
+    @torch.no_grad()
+    def step_cognitive_tick(
+        self,
+        st: Dict[str, Any],
+        current_tick: int,
+        sym_t: torch.Tensor,
+        on_t: torch.Tensor,
+        *,
+        n_rel: int,
+        pred_base: torch.Tensor,
+        wm_slot_mask: torch.Tensor,
+        lesion_mode: Optional[str] = None,
+        pfc_tonic: float = 0.0,
+    ) -> torch.Tensor:
+        """Advance unified Stage-3 + PFC PAULAConnectome by one global tick from external sensory inputs."""
+        spec = self._cog_spec
+        assert spec is not None
+        B = int(st["S"].shape[0])
+        K = int(spec["K"])
+        A = int(spec["A"])
+        nr = int(n_rel)
+        cal = bool(spec["calibrated_spiking"])
+
+        sl_ph = self.slices["phase"]
+        sl_wm = self.slices["wm"]
+        sl_co = self.slices["coinc"]
+        sl_rel = self.slices[f"rel_{nr}"]
+        sl_ap = self.slices[f"acc_pos_{nr}"]
+        sl_an = self.slices[f"acc_neg_{nr}"]
+        sl_pfc = self.slices["pfc"]
+
+        # Read previous connectome compartment states for internal circuit coupling
+        z_ph_prev = st["z_syn"][:, sl_ph]
+        z_wm = st["z_syn"][:, sl_wm].view(B, K, A)
+        z_rel = st["z_syn"][:, sl_rel]
+        O_wm_prev = st["O"][:, sl_wm].view(B, K, A)
+        O_D_prev = st["O"][:, sl_co].view(B, K, A)
+        ph_idx, sl_idx = spec["rel_p3"] if nr == 3 else spec["rel_p6"]
+
+        I_ext = torch.zeros((B, self.N), dtype=torch.float32, device=self.device)
+        reset_mask = torch.zeros((B, self.N), dtype=torch.float32, device=self.device)
+
+        # 1. PhaseRing drive
+        I_shift = 3.2 * on_t * (z_ph_prev @ spec["W_phase_shift"])
+        I_self = (1.0 - on_t) * 1.15 * z_ph_prev
+        I_ext[:, sl_ph] = (I_shift + I_self) / 0.30
+        reset_mask[:, sl_ph] = 0.90 * on_t
+
+        # 2. Working Memory drive + Mongillo STP
+        z_slot = z_ph_prev[:, :K].unsqueeze(-1)
+        theta_t = 0.5 * (1.0 + float(np.sin(2.0 * np.pi * float(current_tick) / 4.0)))
+        u_stp, x_stp = st["u_stp"], st["x_stp"]
+        I_write = 1.85 * z_slot * sym_t.unsqueeze(1)
+        I_maint = 1.75 * u_stp * x_stp * z_wm + 0.95 * theta_t * torch.relu(u_stp - 0.15)
+        I_inh_wm = 0.60 * I_maint.mean(dim=-1, keepdim=True)
+        I_ext[:, sl_wm] = (I_write + torch.clamp(I_maint - I_inh_wm, min=0.0)).reshape(B, K * A)
+
+        # 3. 2-Compartment Dendritic NMDA Coincidence
+        if cal:
+            on_3d = on_t.unsqueeze(-1)
+            V_prox = 0.72 * (1.0 - 0.95 * on_3d) * st["V_prox"] + 0.28 * 1.65 * sym_t.unsqueeze(1)
+            reset_mask[:, sl_co] = 0.95 * on_t
+        else:
+            V_prox = 0.72 * st["V_prox"] + 0.28 * 1.65 * sym_t.unsqueeze(1)
+        V_dist = 0.80 * st["V_dist"] + 0.20 * 2.50 * O_wm_prev
+        st["V_prox"] = V_prox
+        st["V_dist"] = V_dist
+        non_write = torch.clamp(1.0 - 2.5 * z_slot, min=0.0)
+        if lesion_mode in ("no_nmda_coinc", "no_rel", "no_trans_plasticity"):
+            I_nmda = torch.zeros_like(V_dist)
+        else:
+            I_nmda = 2.2 * torch.sigmoid(14.0 * (V_prox - 0.20)) * torch.sigmoid(14.0 * (V_dist - 0.14)) * non_write
+        I_ext[:, sl_co] = (I_nmda - 0.24).reshape(B, K * A)
+
+        # 4. Relational pool R_pool
+        ph_gate = z_ph_prev[:, ph_idx]
+        d_sum = O_D_prev.sum(dim=2)[:, sl_idx]
+        d_ph_k = f"d_ph_{nr}"
+        ph_acc_k = f"ph_acc_{nr}"
+        if cal:
+            d_eff = torch.relu(d_sum - float(spec["nmda_noise_floor"])) * float(spec["scale_d"])
+            i_raw = 1.60 * ph_gate * d_eff
+            i_lat = float(spec["rel_lat_inh"]) * (i_raw.sum(dim=1, keepdim=True) - i_raw)
+            I_ext[:, sl_rel] = torch.clamp(i_raw - i_lat, min=0.0) - 0.12
+            reset_mask[:, sl_rel] = 0.90 * on_t
+            d_ph = 0.76 * (1.0 - 0.90 * on_t) * st[d_ph_k] + 0.24 * ph_gate
+            ph_acc = torch.clamp(0.75 * (1.0 - 0.90 * on_t) * st[ph_acc_k] + 0.85 * torch.relu(d_ph - 0.34), 0.0, 1.0)
+            st[d_ph_k] = d_ph
+            st[ph_acc_k] = ph_acc
+        else:
+            I_ext[:, sl_rel] = 0.55 * ph_gate * d_sum
+            st[ph_acc_k] = 0.80 * st[ph_acc_k] + 0.20 * (1.25 * ph_gate)
+
+        # 5. ACC_err mismatch neurons
+        ph_acc_cur = st[ph_acc_k]
+        if lesion_mode == "no_rel":
+            I_pos = torch.zeros_like(z_rel)
+            I_neg = torch.zeros_like(z_rel)
+        elif cal:
+            pred_dyn = pred_base * ph_acc_cur
+            err = z_rel - pred_dyn
+            I_pos = 3.2 * ph_acc_cur * torch.relu(err - 0.06)
+            I_neg = 3.2 * ph_acc_cur * torch.relu(-err - 0.06)
+        else:
+            I_pos = 1.8 * ph_gate * torch.relu(z_rel - pred_base)
+            I_neg = 1.8 * ph_gate * torch.relu(pred_base - z_rel)
+        if cal:
+            I_ext[:, sl_ap] = I_pos - 0.90 * I_neg - 0.04
+            I_ext[:, sl_an] = I_neg - 0.90 * I_pos - 0.04
+            reset_mask[:, sl_ap] = 0.90 * on_t
+            reset_mask[:, sl_an] = 0.90 * on_t
+        else:
+            I_ext[:, sl_ap] = I_pos - 0.08
+            I_ext[:, sl_an] = I_neg - 0.08
+
+        # 6. PFC tonic bias (recurrent excitation, mutual pool inhibition, and W_mod stress handled by connectome)
+        if pfc_tonic > 0.0:
+            I_ext[:, sl_pfc] = float(pfc_tonic)
+
+        # Suppress z_trace overwrite for cognitive slices (we use tailored cognitive compartment trace decays below)
+        saved_z = st["z_syn"].clone()
+        O_all = self.step_tick(
+            st,
+            current_tick,
+            I_ext=I_ext,
+            reset_mask=reset_mask,
+            disable_apical=True,
+            disable_mod=(lesion_mode == "no_acc_m_stress"),
+        )
+
+        # Apply exact cognitive slot masks & trace filters back onto unified state
+        O_ph = O_all[:, sl_ph]
+        st["z_syn"][:, sl_ph] = 0.76 * (1.0 - 0.90 * on_t) * saved_z[:, sl_ph] + 0.55 * O_ph
+
+        O_wm = O_all[:, sl_wm].view(B, K, A) * wm_slot_mask
+        st["O"][:, sl_wm] = O_wm.reshape(B, K * A)
+        st["u_stp"] = torch.clamp(0.985 * u_stp + 0.015 * 0.10 + 0.35 * (1.0 - u_stp) * O_wm, 0.05, 0.98)
+        st["x_stp"] = torch.clamp(0.88 * x_stp + 0.12 * 1.0 - 0.14 * u_stp * x_stp * O_wm, 0.10, 1.0)
+        st["z_syn"][:, sl_wm] = (0.72 * saved_z[:, sl_wm].view(B, K, A) + 0.45 * O_wm).reshape(B, K * A)
+
+        O_rel = O_all[:, sl_rel]
+        if cal:
+            st["z_syn"][:, sl_rel] = torch.clamp(0.94 * (1.0 - 0.90 * on_t) * saved_z[:, sl_rel] + 0.85 * O_rel, 0.0, 0.85)
+        else:
+            st["z_syn"][:, sl_rel] = 0.80 * saved_z[:, sl_rel] + 0.20 * (2.0 * O_rel)
+
+        return O_all
+
+    @torch.no_grad()
+    def step_tick(
+        self,
+        state: Dict[str, Any],
+        current_tick: int,
+        *,
+        I_ext: Optional[torch.Tensor] = None,
+        I_inh_ext: Optional[torch.Tensor] = None,
+        reset_mask: Optional[torch.Tensor] = None,
+        rec_scale: Optional[torch.Tensor] = None,
+        W_exc_override: Optional[torch.Tensor] = None,
+        disable_apical: bool = False,
+        disable_mod: bool = False,
+        k_est_by_region: Optional[torch.Tensor] = None,
+        update_homeo_f_avg: bool = False,
+    ) -> torch.Tensor:
+        """Advance ALL N neurons across ALL regions simultaneously on ONE global clock."""
+        B = int(state["S"].shape[0])
+
+        # 1. Axonal synaptic trace & centering (per neuron on unified graph)
+        z_prev = state["z_syn"]
+        z_new = self.z_decay.unsqueeze(0) * z_prev + state["O"]
+        state["z_syn"] = z_new
+        src_act = torch.where(self.use_z_trace.unsqueeze(0), z_new, state["O"])
+
+        if bool(self.center_f_avg.any().item()):
+            k_reg = k_est_by_region if k_est_by_region is not None else torch.clamp(
+                (self.F_avg.unsqueeze(1) * self._region_onehot).sum(dim=0), min=1.0
+            )
+            reg_src_sum = src_act @ self._region_onehot  # [B, R]
+            norm_src_sum = reg_src_sum / torch.clamp(k_reg.unsqueeze(0), min=1.0)
+            src_shift = self.F_avg.unsqueeze(0) * (norm_src_sum @ self._region_onehot.T)
+            src_act = torch.where(self.center_f_avg.unsqueeze(0), src_act - src_shift, src_act)
+
+        # 2. Apical NMDA compartment & Neuromodulatory M_vector updated directly via W_apical & W_mod
+        if disable_apical:
+            v_ap = torch.zeros_like(state["V_apical"])
+        else:
+            v_ap = torch.clamp(
+                self.apical_decay.unsqueeze(0) * state["V_apical"] + (state["O"] @ self.W_apical),
+                0.0,
+                1.0,
+            )
+            state["V_apical"] = v_ap
+
+        if disable_mod:
+            state["M_vector"].zero_()
+        else:
+            for k in (0, 1):
+                m_drv = state["O"] @ self.W_mod[:, :, k]
+                gk = self.gamma[:, k].unsqueeze(0)
+                state["M_vector"][:, :, k] = gk * state["M_vector"][:, :, k] + (1.0 - gk) * m_drv
+
+        # 3. Excitatory & inhibitory connectome synaptic currents (local recurrent trace intra-region; axonal O inter-region)
+        w_ex = W_exc_override if W_exc_override is not None else self.W_exc
+        I_exc = (src_act @ (w_ex * self._intra_region_mask)) + (state["O"] @ (w_ex * self._inter_region_mask))
+        if rec_scale is not None:
+            I_exc = I_exc * rec_scale
+        if bool((self.apical_mod_gain != 0.0).any().item()):
+            ap_g = self.apical_mod_gain.unsqueeze(0) * v_ap
+            I_exc = torch.relu(I_exc) * (1.0 + ap_g) - torch.relu(-I_exc)
+
+        src_inh = torch.where(self.use_z_trace.unsqueeze(0), z_new, state["O"])
+        I_inh_syn = src_inh @ self.W_inh
+        I_t = I_exc - I_inh_syn
+        if I_ext is not None:
+            I_t = I_t + I_ext
+        if I_inh_ext is not None:
+            I_t = I_t - I_inh_ext
+
+        # 4. SFA & neuromodulatory SFA gain (M_vector -> SFA destabilization)
+        if bool(self.sfa_enabled.any().item()):
+            state["a_sfa"] = self.sfa_decay.unsqueeze(0) * state["a_sfa"] + self.sfa_inc.unsqueeze(0) * state["O"]
+
+        if reset_mask is not None:
+            state["S"] = state["S"] * (1.0 - reset_mask)
+
+        # 5. Regional PV Basket E-I shunting + Model-H integration
+        if bool(self.ei_shunting.any().item()):
+            denom_reg = k_est_by_region if k_est_by_region is not None else self._region_sizes
+            inh_sig_r = (state["O"] @ self._region_onehot) / torch.clamp(denom_reg.unsqueeze(0), min=1.0)
+            beta_r = self._region_beta_inh.unsqueeze(0)
+            state["I_inh_region"] = beta_r * state["I_inh_region"] + (1.0 - beta_r) * inh_sig_r
+            neuron_inh = state["I_inh_region"] @ self._region_onehot.T
+            leak = torch.where(self.ei_shunting.unsqueeze(0), 1.0 + self.g_shunt.unsqueeze(0) * neuron_inh, torch.ones_like(neuron_inh))
+            inh_sub = torch.where(self.ei_shunting.unsqueeze(0), self.w_lat_inh.unsqueeze(0) * neuron_inh, torch.zeros_like(neuron_inh))
+            S_next = state["S"] + self.inv_lambda.unsqueeze(0) * (-leak * state["S"] + I_t) - inh_sub
+        else:
+            S_next = state["S"] + self.inv_lambda.unsqueeze(0) * (-state["S"] + I_t)
+        state["S"] = torch.clamp(S_next, self.clamp_min_s.unsqueeze(0), self.clamp_max_s.unsqueeze(0))
+
+        # 6. Dynamic thresholds + Homeostasis + Neuromodulated SFA + Firing
+        r_vec = torch.where(
+            self.homeostatic_r,
+            torch.clamp(self.r_base + self.k_homeo * (self.F_avg - self.f_target), min=0.02, max=5.0),
+            self.r_base,
+        )
+        r_vec = (r_vec.unsqueeze(0) + (state["M_vector"] * self.w_r.unsqueeze(0)).sum(dim=2))
+        b_vec = r_vec + torch.clamp(self.b_base - self.r_base, min=0.0).unsqueeze(0)
+        b_vec = b_vec + (state["M_vector"] * self.w_b.unsqueeze(0)).sum(dim=2)
+
+        if bool(self.sfa_enabled.any().item()):
+            sfa_g = self.sfa_base_scale.unsqueeze(0) + (state["M_vector"] * self.sfa_mod_gain.unsqueeze(0)).sum(dim=2)
+            a_eff = torch.where(self.sfa_enabled.unsqueeze(0), state["a_sfa"] * sfa_g, torch.zeros_like(state["a_sfa"]))
+            r_tick = r_vec + a_eff
+            b_tick = b_vec + a_eff
+        else:
+            r_tick = r_vec
+            b_tick = b_vec
+
+        dt_fire = float(current_tick) - state["t_last_fire"]
+        c_f = self.c.to(torch.float32).unsqueeze(0)
+        thresh = torch.where(dt_fire <= c_f, b_tick, r_tick)
+        fired = (state["S"] >= thresh) & (dt_fire >= c_f)
+
+        if self.kwta_regions:
+            for rname, kw in self.kwta_regions.items():
+                sl = self.slices[rname]
+                f_reg = fired[:, sl]
+                if kw == 1 and bool((f_reg.sum(dim=1) > 1).any().item()):
+                    s_win = state["S"][:, sl].masked_fill(~f_reg, -1e9)
+                    top1 = s_win.argmax(dim=1, keepdim=True)
+                    f_reg.copy_(f_reg & torch.zeros_like(f_reg).scatter_(1, top1, True))
+                elif kw > 1 and bool((f_reg.sum(dim=1) > kw).any().item()):
+                    for bi in range(B):
+                        if int(f_reg[bi].sum().item()) > kw:
+                            idx_f = torch.nonzero(f_reg[bi], as_tuple=False).squeeze(1)
+                            keep = torch.topk(state["S"][bi, sl][idx_f] - thresh[bi, sl][idx_f], k=kw, largest=True).indices
+                            f_reg[bi].zero_()
+                            f_reg[bi, idx_f[keep]] = True
+
+        O_cur = torch.where(fired, self.p.unsqueeze(0), torch.zeros_like(state["S"]))
+        state["S"] = torch.where(fired, torch.zeros_like(state["S"]), state["S"])
+        state["t_last_fire"] = torch.where(fired, torch.full_like(state["t_last_fire"], float(current_tick)), state["t_last_fire"])
+        state["O"] = O_cur
+        if update_homeo_f_avg:
+            self.F_avg = self.beta_avg * self.F_avg + (1.0 - self.beta_avg) * O_cur.mean(dim=0)
+        return O_cur
+
+
 class PAULASpikingNetwork:
     """Multi-layer end-to-end spiking PAULA network with online local & retrograde plasticity."""
 
@@ -1968,7 +2834,32 @@ class PAULASpikingNetwork:
         self._stream_step: int = 0
         self.auto_trigger_steps: List[int] = []
         self._lcne_prev_burst: bool = True
-        if self.cfg.hlop_online_streaming or self.cfg.auto_sleep_enabled:
+        self._acc_err_drive: Optional[torch.Tensor] = None
+
+        conn_regions: List[Tuple[str, int, PAULASpikingConfig]] = []
+        for idx, h_lyr in enumerate(self.hidden_layers):
+            h_conn_cfg = PAULASpikingConfig(**vars(h_lyr.cfg))
+            h_conn_cfg.gamma = (0.85, 0.85)
+            h_conn_cfg.use_rust_kernel = False
+            conn_regions.append((f"hidden_{idx}", h_lyr.out_dim, h_conn_cfg))
+        ro_conn_cfg = PAULASpikingConfig(**vars(self.readout_layer.cfg))
+        ro_conn_cfg.use_rust_kernel = False
+        conn_regions.append(("readout", self.num_classes, ro_conn_cfg))
+
+        self._has_lcne_slice = bool(self.cfg.hlop_online_streaming or self.cfg.auto_sleep_enabled)
+        if self._has_lcne_slice:
+            acc_err_cfg = PAULASpikingConfig(
+                lambda_param=1.0,
+                r_base=0.52,
+                b_base=0.52,
+                c=1,
+                max_delay=0,
+                homeostatic_r=False,
+                ei_shunting=False,
+                sfa_enabled=False,
+                n_branches=1,
+                use_rust_kernel=False,
+            )
             lcne_cfg = PAULASpikingConfig(
                 lambda_param=3.5,
                 r_base=0.58,
@@ -1983,19 +2874,31 @@ class PAULASpikingNetwork:
                 n_branches=1,
                 use_rust_kernel=False,
             )
-            self.lcne_layer: Optional[PAULASpikingLayer] = PAULASpikingLayer(
-                self.num_classes,
-                8,
-                cfg=lcne_cfg,
-                allow_negative_weights=False,
-                learn_weights=False,
-                seed=self.seed + 991,
-                device=self.device,
+            conn_regions.append(("acc_err", self.num_classes, acc_err_cfg))
+            conn_regions.append(("lcne", 8, lcne_cfg))
+
+        self.connectome = PAULAConnectome(
+            conn_regions,
+            seed=self.seed + 991,
+            device=self.device,
+        )
+        if self._has_lcne_slice:
+            self.connectome.connect_regions(
+                "acc_err",
+                "lcne",
+                torch.ones((self.num_classes, 8), dtype=torch.float32, device=self.device),
+                kind="exc",
             )
-            self.lcne_layer.u_i_info.fill_(1.0)
-            self.lcne_layer._dirty_bins = True
-        else:
-            self.lcne_layer = None
+            for idx, h_lyr in enumerate(self.hidden_layers):
+                self.connectome.connect_regions(
+                    "lcne",
+                    f"hidden_{idx}",
+                    torch.full((8, h_lyr.out_dim), 1.0 / 8.0, dtype=torch.float32, device=self.device),
+                    kind="mod",
+                    mod_channel=0,
+                )
+            self._acc_err_drive = torch.zeros((1, self.num_classes), dtype=torch.float32, device=self.device)
+            self._acc_err_drive[:, 0] = 1.0
 
     @torch.no_grad()
     def _multiwindow_dendritic_pool(self, seq: torch.Tensor) -> torch.Tensor:
@@ -2143,25 +3046,38 @@ class PAULASpikingNetwork:
             else:
                 delta_ro = y_oh - probs  # [B, C] -> M_reward = relu(delta), M_stress = relu(-delta)
 
-        # Boundary-free genuine PAULASpikingLayer ACC M_reward -> LC-NE neuromodulation + continuous Frey-Morris STC HLOP
-        if self.lcne_layer is not None:
-            m_rew_in = torch.relu(delta_ro)
-            st_lc = self.lcne_layer.init_tick_state(int(m_rew_in.shape[0]))
-            lc_sum = 0.0
-            for t_lc in range(8):
-                o_lc = self.lcne_layer.step_tick(st_lc, m_rew_in, t_lc)
-                lc_sum += float(o_lc.mean().item())
-            m_ne_burst = lc_sum / 8.0
+        # Boundary-free single-clock PAULAConnectome ACC -> LC-NE -> M_vector -> continuous STC HLOP
+        if self._has_lcne_slice and self._acc_err_drive is not None:
+            B_cur = int(X_batch.shape[0])
+            if int(self._acc_err_drive.shape[0]) != B_cur:
+                acc_in = self._acc_err_drive.mean(dim=0, keepdim=True).expand(B_cur, -1)
+            else:
+                acc_in = self._acc_err_drive
+            sl_acc = self.connectome.slices["acc_err"]
+            st_conn = self.connectome.init_state(B_cur)
+            I_ext_c = torch.zeros((B_cur, self.connectome.N), dtype=torch.float32, device=self.device)
+            I_ext_c[:, sl_acc] = acc_in
+            # Step entire connectome on the exact same T-tick clock (acc_err -> lcne -> W_mod -> hidden M_vector)
+            for t_c in range(T_len):
+                self.connectome.step_tick(st_conn, t_c, I_ext=I_ext_c)
 
-            # Feed continuous neuromodulatory burst directly into hidden STC HLOP synapses (zero if-orchestrator)
+            if self.hidden_layers:
+                sl_h0 = self.connectome.slices["hidden_0"]
+                m_ne_burst = float(st_conn["M_vector"][:, sl_h0, 0].mean().item())
+            else:
+                sl_lc = self.connectome.slices["lcne"]
+                m_ne_burst = float(st_conn["O"][:, sl_lc].mean().item())
+
+            # Feed continuous neuromodulatory burst directly from hidden M_vector into STC HLOP (zero if-triggers)
             if cfg.hlop_online_streaming:
                 cur_in_hlop = X_batch.to(device=self.device, dtype=torch.float32)
                 for h_idx, h_lyr in enumerate(self.hidden_layers):
                     h_seq_in = cur_in_hlop if h_idx == 0 else outs[h_idx - 1]["O_seq"]
                     h_lyr.step_hlop_stc_neuromod(h_seq_in, m_ne_burst)
 
-            # Passive telemetry logging of LC-NE burst onset steps
-            is_burst = m_ne_burst > 0.06
+            # Update causal ACC error trace for next trial & log burst-onset telemetry
+            self._acc_err_drive = torch.where(y_oh > 0.5, torch.relu(delta_ro), torch.zeros_like(delta_ro))
+            is_burst = m_ne_burst > 0.05
             if is_burst and (not self._lcne_prev_burst):
                 self.auto_trigger_steps.append(int(self._stream_step))
             self._lcne_prev_burst = is_burst
@@ -4706,18 +5622,15 @@ class SymbolicAssemblyPAULASubstrate:
                 n_branches=1,
                 use_rust_kernel=False,
             )
-            self.sym_layer: Optional[PAULASpikingLayer] = PAULASpikingLayer(
-                self.feat_sens_dim,
-                self.n_assemblies,
-                cfg=sym_cfg,
+            self.connectome: Optional[PAULAConnectome] = PAULAConnectome(
+                [("sym", self.n_assemblies, sym_cfg)],
                 seed=self.seed + 202,
                 device=self.device,
             )
-            self.sym_layer.u_i_info.copy_(self.W_sym)
-            self.sym_layer.F_avg.fill_(p_tgt_s2)
-            self.sym_layer._dirty_bins = True
+            sl_sym = self.connectome.slices["sym"]
+            self.connectome.F_avg[sl_sym].fill_(p_tgt_s2)
         else:
-            self.sym_layer = None
+            self.connectome = None
         self.sens_decorr: Optional[OnlineEIDecorrelator] = (
             OnlineEIDecorrelator(self.feat_sens_dim, eta=0.15, alpha=1.0, decay=0.01, device=self.device)
             if use_ei_decorr
@@ -4939,15 +5852,22 @@ class SymbolicAssemblyPAULASubstrate:
 
     @torch.no_grad()
     def _spiking_ei_discretize(self, feats_n: torch.Tensor, *, update_homeo: bool = False) -> torch.Tensor:
-        """Pure PAULASpikingLayer + PV basket lateral competition Stage-2 SDR (0% torch.topk, 0% inline LIF)."""
-        assert self.sym_layer is not None
+        """Unified PAULAConnectome + PV basket lateral competition Stage-2 SDR (0% torch.topk, 0% inline LIF)."""
+        assert self.connectome is not None
+        sl_sym = self.connectome.slices["sym"]
+        B = int(feats_n.shape[0])
         ramps = torch.linspace(0.95, 2.05, 12, dtype=torch.float32, device=self.device).view(1, 12, 1)
-        X_seq = feats_n.unsqueeze(1) * ramps
-        out = self.sym_layer.forward_sequence(X_seq, record_traces=False, update_homeo_f_avg=False, training=False)
-        O_ever = (out["O_seq"].sum(dim=1) > 0.5).to(torch.float32)
+        I_seq = (feats_n @ self.W_sym).unsqueeze(1) * ramps
+        st = self.connectome.init_state(B)
+        I_ext = torch.zeros((B, self.connectome.N), dtype=torch.float32, device=self.device)
+        O_ever = torch.zeros((B, self.n_assemblies), dtype=torch.float32, device=self.device)
+        for t in range(12):
+            I_ext[:, sl_sym] = I_seq[:, t, :]
+            o_t = self.connectome.step_tick(st, t, I_ext=I_ext)
+            O_ever = torch.maximum(O_ever, o_t[:, sl_sym])
         if update_homeo:
-            self.sym_layer.F_avg.mul_(0.90).add_(0.10 * O_ever.mean(dim=0))
-            self.F_sym.copy_(self.sym_layer.F_avg)
+            self.connectome.F_avg[sl_sym].mul_(0.90).add_(0.10 * O_ever.mean(dim=0))
+            self.F_sym.copy_(self.connectome.F_avg[sl_sym])
         if self.flat_sdr:
             return O_ever
         return F.normalize(O_ever, dim=1, eps=1e-6)
@@ -4989,7 +5909,8 @@ class SymbolicAssemblyPAULASubstrate:
         target_freq = float(self.k_asm) / float(self.n_assemblies)
 
         if self.spiking_ei_stage2:
-            assert self.sym_layer is not None
+            assert self.connectome is not None
+            sl_sym = self.connectome.slices["sym"]
             n = len(x_t)
             if n == 0:
                 return
@@ -5010,15 +5931,13 @@ class SymbolicAssemblyPAULASubstrate:
                         seed_cnt += int(f_b.shape[0])
                         if seed_cnt >= self.n_assemblies:
                             f_cat = torch.cat(seed_buf, dim=0)[: self.n_assemblies]
-                            self.sym_layer.u_i_info.copy_(F.normalize(f_cat.T, dim=0, eps=1e-6))
-                            self.sym_layer.F_avg.fill_(target_freq)
-                            self.sym_layer._dirty_bins = True
-                            self.W_sym.copy_(self.sym_layer.u_i_info)
+                            self.W_sym.copy_(F.normalize(f_cat.T, dim=0, eps=1e-6))
+                            self.connectome.F_avg[sl_sym].fill_(target_freq)
                             self._sym_seeded = True
                             seed_buf.clear()
                         continue
                     O_sp = self._spiking_ei_discretize(f_b, update_homeo=True)
-                    w_cur = self.sym_layer.u_i_info
+                    w_cur = self.W_sym
                     y_proj = f_b @ w_cur
                     dW = (
                         self.eta_sym
@@ -5026,18 +5945,14 @@ class SymbolicAssemblyPAULASubstrate:
                         * ((f_b.T @ O_sp) - w_cur * (O_sp * y_proj).sum(dim=0, keepdim=True))
                         / float(max(1, len(f_b)))
                     )
-                    self.sym_layer.u_i_info.copy_(F.normalize(w_cur + dW, dim=0, eps=1e-6))
-                    self.sym_layer._dirty_bins = True
-                    self.W_sym.copy_(self.sym_layer.u_i_info)
+                    self.W_sym.copy_(F.normalize(w_cur + dW, dim=0, eps=1e-6))
             if not self._sym_seeded and seed_buf:
                 f_cat = torch.cat(seed_buf, dim=0)
                 k_have = int(f_cat.shape[0])
                 if k_have > 0:
                     idx_rep = torch.arange(self.n_assemblies, device=self.device) % k_have
-                    self.sym_layer.u_i_info.copy_(F.normalize(f_cat[idx_rep].T, dim=0, eps=1e-6))
-                    self.sym_layer.F_avg.fill_(target_freq)
-                    self.sym_layer._dirty_bins = True
-                    self.W_sym.copy_(self.sym_layer.u_i_info)
+                    self.W_sym.copy_(F.normalize(f_cat[idx_rep].T, dim=0, eps=1e-6))
+                    self.connectome.F_avg[sl_sym].fill_(target_freq)
                     self._sym_seeded = True
             return
 
@@ -5755,23 +6670,9 @@ class SpikingCognitivePAULACircuit:
         self.device = device if device is not None else substrate.device
         self.spiking_rules: Dict[str, torch.Tensor] = {}
 
-        # Ring adjacency shift matrix P_0 -> P_1 -> P_2 -> P_3 -> P_0
-        w_sh = torch.zeros((4, 4), dtype=torch.float32, device=self.device)
-        for p in range(4):
-            w_sh[p, (p + 1) % 4] = 1.0
-        self._W_phase_shift = w_sh
-        self._rel_pairs_3 = (
-            torch.tensor([1, 2, 2], dtype=torch.long, device=self.device),
-            torch.tensor([0, 0, 1], dtype=torch.long, device=self.device),
-        )
-        self._rel_pairs_6 = (
-            torch.tensor([1, 2, 2, 3, 3, 3], dtype=torch.long, device=self.device),
-            torch.tensor([0, 0, 1, 0, 1, 2], dtype=torch.long, device=self.device),
-        )
-
-        # Genuine PAULASpikingLayer populations for all Stage-3 cognitive subcircuits
-        def _mk_pop(in_d: int, out_d: int, *, lam: float, r_b: float, c_r: int, kw: int = 0, sfa: bool = False, sfa_i: float = 0.16, sfa_d: float = 0.92, sd_off: int = 0) -> PAULASpikingLayer:
-            pcfg = PAULASpikingConfig(
+        # Unified Stage-3 + PFC Connectome (ONE state, ONE connectivity graph, ONE global clock)
+        def _mk_cfg(lam: float, r_b: float, c_r: int, *, sfa: bool = False, sfa_i: float = 0.16, sfa_d: float = 0.92) -> PAULASpikingConfig:
+            return PAULASpikingConfig(
                 lambda_param=float(lam),
                 r_base=float(r_b),
                 b_base=float(r_b),
@@ -5785,35 +6686,37 @@ class SpikingCognitivePAULACircuit:
                 n_branches=1,
                 use_rust_kernel=False,
             )
-            lyr = PAULASpikingLayer(in_d, out_d, cfg=pcfg, learn_weights=False, seed=self.seed + sd_off, device=self.device)
-            lyr.u_i_info.zero_()
-            lyr._dirty_bins = True
-            lyr.kwta_k = int(kw)
-            return lyr
 
-        self.phase_layer = _mk_pop(4, 4, lam=1.0 / 0.30, r_b=0.75, c_r=2, kw=1, sd_off=10)
-        self.wm_layer = _mk_pop(self.n_assemblies, self.n_wm_slots * self.n_assemblies, lam=1.0 / 0.36, r_b=0.52, c_r=2, sd_off=20)
-        self.coinc_layer = _mk_pop(self.n_wm_slots * self.n_assemblies, self.n_wm_slots * self.n_assemblies, lam=1.0 / 0.40, r_b=0.50, c_r=2, sd_off=30)
         lam_rel = (1.0 / 0.28) if self.calibrated_spiking else (1.0 / 0.38)
         r_rel = 0.50 if self.calibrated_spiking else 0.48
-        self.rel_layer_3 = _mk_pop(3, 3, lam=lam_rel, r_b=r_rel, c_r=2, sd_off=40)
-        self.rel_layer_6 = _mk_pop(6, 6, lam=lam_rel, r_b=r_rel, c_r=2, sd_off=41)
         lam_acc = (1.0 / 0.30) if self.calibrated_spiking else (1.0 / 0.40)
         r_acc = 0.32 if self.calibrated_spiking else 0.30
-        self.acc_pos_layer_3 = _mk_pop(3, 3, lam=lam_acc, r_b=r_acc, c_r=2, sd_off=50)
-        self.acc_neg_layer_3 = _mk_pop(3, 3, lam=lam_acc, r_b=r_acc, c_r=2, sd_off=51)
-        self.acc_pos_layer_6 = _mk_pop(6, 6, lam=lam_acc, r_b=r_acc, c_r=2, sd_off=52)
-        self.acc_neg_layer_6 = _mk_pop(6, 6, lam=lam_acc, r_b=r_acc, c_r=2, sd_off=53)
-        self.pfc_layer = _mk_pop(
-            self.k_pfc_pools * self.pfc_pool_size,
-            self.k_pfc_pools * self.pfc_pool_size,
-            lam=1.0 / 0.45,
-            r_b=0.35,
-            c_r=2,
-            sfa=True,
-            sfa_i=0.16,
-            sfa_d=0.92,
-            sd_off=60,
+        regions = [
+            ("phase", 4, _mk_cfg(1.0 / 0.30, 0.75, 2)),
+            ("wm", self.n_wm_slots * self.n_assemblies, _mk_cfg(1.0 / 0.36, 0.52, 2)),
+            ("coinc", self.n_wm_slots * self.n_assemblies, _mk_cfg(1.0 / 0.40, 0.50, 2)),
+            ("rel_3", 3, _mk_cfg(lam_rel, r_rel, 2)),
+            ("acc_pos_3", 3, _mk_cfg(lam_acc, r_acc, 2)),
+            ("acc_neg_3", 3, _mk_cfg(lam_acc, r_acc, 2)),
+            ("rel_6", 6, _mk_cfg(lam_rel, r_rel, 2)),
+            ("acc_pos_6", 6, _mk_cfg(lam_acc, r_acc, 2)),
+            ("acc_neg_6", 6, _mk_cfg(lam_acc, r_acc, 2)),
+            ("pfc", self.k_pfc_pools * self.pfc_pool_size, _mk_cfg(1.0 / 0.45, 0.35, 2, sfa=True, sfa_i=0.16, sfa_d=0.92)),
+        ]
+        self.connectome = PAULAConnectome(regions, seed=self.seed, device=self.device)
+        self.connectome.set_region_k_wta("phase", 1)
+        scale_d = (8.0 / float(max(4, self.substrate.k_asm))) if getattr(self.substrate, "flat_sdr", False) else 1.0
+        p_cap = 0.90 if self.calibrated_spiking else 1.5
+        self.connectome.configure_cognitive_microcircuit(
+            n_assemblies=self.n_assemblies,
+            n_wm_slots=self.n_wm_slots,
+            k_pfc_pools=self.k_pfc_pools,
+            pfc_pool_size=self.pfc_pool_size,
+            calibrated_spiking=self.calibrated_spiking,
+            nmda_noise_floor=self.nmda_noise_floor,
+            rel_lat_inh=self.rel_lat_inh,
+            scale_d=scale_d,
+            p_cap=p_cap,
         )
 
     @torch.no_grad()
@@ -5859,40 +6762,35 @@ class SpikingCognitivePAULACircuit:
         active_pfc_rule: Optional[torch.Tensor] = None,
         w_pfc_to_rel: Optional[torch.Tensor] = None,
         lesion_mode: Optional[str] = None,
+        conn_state: Optional[Dict[str, Any]] = None,
+        tick_offset: int = 0,
+        pfc_tonic: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
-        """Run tick-by-tick Model-H PAULASpikingLayer Stage-3 rollout strictly over continuous spike trains."""
+        """Run unified single-clock PAULAConnectome Stage-3 + PFC rollout strictly over continuous spike trains."""
         O_sym_d = O_sym_stream.to(device=self.device, dtype=torch.float32)
         O_on_d = O_onset.to(device=self.device, dtype=torch.float32)
         B, T_tot, A = O_sym_d.shape
         K = self.n_wm_slots
         nr = int(n_rel)
-        ph_idx, sl_idx = self._rel_pairs_3 if nr == 3 else self._rel_pairs_6
 
-        rel_layer = self.rel_layer_3 if nr == 3 else self.rel_layer_6
-        acc_pos_layer = self.acc_pos_layer_3 if nr == 3 else self.acc_pos_layer_6
-        acc_neg_layer = self.acc_neg_layer_3 if nr == 3 else self.acc_neg_layer_6
-
-        # Allocate tick states on genuine PAULASpikingLayer populations
-        st_ph = self.phase_layer.init_tick_state(B)
-        z_ph = torch.zeros((B, 4), dtype=torch.float32, device=self.device)
-        z_ph[:, 3] = 1.0
-
-        st_wm = self.wm_layer.init_tick_state(B)
-        u_stp = torch.full((B, K, A), 0.10, dtype=torch.float32, device=self.device)
-        x_stp = torch.ones((B, K, A), dtype=torch.float32, device=self.device)
-        z_wm = torch.zeros((B, K, A), dtype=torch.float32, device=self.device)
-
-        st_D = self.coinc_layer.init_tick_state(B)
-        V_prox = torch.zeros((B, 1, A), dtype=torch.float32, device=self.device)
-        V_dist = torch.zeros((B, K, A), dtype=torch.float32, device=self.device)
-
-        st_rel = rel_layer.init_tick_state(B)
-        z_rel = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
-        d_ph = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
-        ph_acc_env = torch.zeros((B, nr), dtype=torch.float32, device=self.device)
-
-        st_pos = acc_pos_layer.init_tick_state(B)
-        st_neg = acc_neg_layer.init_tick_state(B)
+        st = conn_state if conn_state is not None else self.connectome.init_state(B)
+        if conn_state is not None:
+            # Reset only sensory/WM/relational/ACC trial slices while keeping persistent PFC attractor & M_vector
+            sl_pfc = self.connectome.slices["pfc"]
+            pfc_s = st["S"][:, sl_pfc].clone()
+            pfc_o = st["O"][:, sl_pfc].clone()
+            pfc_tl = st["t_last_fire"][:, sl_pfc].clone()
+            pfc_sfa = st["a_sfa"][:, sl_pfc].clone()
+            pfc_m = st["M_vector"][:, sl_pfc, :].clone()
+            fresh = self.connectome.init_state(B)
+            for k_s, v_s in fresh.items():
+                if k_s in st and torch.is_tensor(st[k_s]):
+                    st[k_s].copy_(v_s)
+            st["S"][:, sl_pfc].copy_(pfc_s)
+            st["O"][:, sl_pfc].copy_(pfc_o)
+            st["t_last_fire"][:, sl_pfc].copy_(pfc_tl)
+            st["a_sfa"][:, sl_pfc].copy_(pfc_sfa)
+            st["M_vector"][:, sl_pfc, :].copy_(pfc_m)
 
         p_cap = 0.90 if self.calibrated_spiking else 1.5
         if active_pfc_rule is not None and w_pfc_to_rel is not None:
@@ -5901,13 +6799,20 @@ class SpikingCognitivePAULACircuit:
             pred_base = torch.clamp(w_pfc_to_rel.view(1, nr), 0.0, p_cap)
         else:
             pred_base = torch.zeros((1, nr), dtype=torch.float32, device=self.device)
-        scale_d = (8.0 / float(max(4, self.substrate.k_asm))) if getattr(self.substrate, "flat_sdr", False) else 1.0
+
+        sl_wm = self.connectome.slices["wm"]
+        sl_co = self.connectome.slices["coinc"]
+        sl_rel = self.connectome.slices[f"rel_{nr}"]
+        sl_ap = self.connectome.slices[f"acc_pos_{nr}"]
+        sl_an = self.connectome.slices[f"acc_neg_{nr}"]
+        sl_pfc = self.connectome.slices["pfc"]
 
         O_wm_hist = torch.zeros((B, T_tot, K, A), dtype=torch.float32, device=self.device)
         O_D_hist = torch.zeros((B, T_tot, K, A), dtype=torch.float32, device=self.device)
         O_rel_hist = torch.zeros((B, T_tot, nr), dtype=torch.float32, device=self.device)
         O_pos_hist = torch.zeros((B, T_tot, nr), dtype=torch.float32, device=self.device)
         O_neg_hist = torch.zeros((B, T_tot, nr), dtype=torch.float32, device=self.device)
+        O_pfc_hist = torch.zeros((B, T_tot, self.k_pfc_pools * self.pfc_pool_size), dtype=torch.float32, device=self.device)
 
         wm_slot_mask = torch.ones((1, K, 1), dtype=torch.float32, device=self.device)
         if lesion_mode == "no_wm":
@@ -5918,114 +6823,25 @@ class SpikingCognitivePAULACircuit:
             wm_slot_mask[:, 1, :] = 0.0
         elif lesion_mode == "no_wm_slot2" and K > 2:
             wm_slot_mask[:, 2, :] = 0.0
-        no_coinc = lesion_mode in ("no_nmda_coinc", "no_rel", "no_trans_plasticity")
 
         for t in range(T_tot):
-            tf = float(t)
-            on_t = O_on_d[:, t : t + 1]
-            sym_t = O_sym_d[:, t, :]
-
-            # --- 1. PhaseRing via PAULASpikingLayer (1-WTA) ---
-            z_ph_prev = z_ph
-            I_shift = 3.2 * on_t * (z_ph_prev @ self._W_phase_shift)
-            I_self = (1.0 - on_t) * 1.15 * z_ph_prev
-            # Preserve exact onset reset of residual S before integrating (I_shift + I_self) / 0.30
-            O_ph = self.phase_layer.step_tick(
-                st_ph,
-                None,
-                t,
-                I_ext=(I_shift + I_self) / 0.30,
-                reset_mask=0.90 * on_t,
-                clamp_min_s=0.0,
-                clamp_max_s=1000.0,
+            O_all = self.connectome.step_cognitive_tick(
+                st,
+                int(tick_offset) + t,
+                O_sym_d[:, t, :],
+                O_on_d[:, t : t + 1],
+                n_rel=nr,
+                pred_base=pred_base,
+                wm_slot_mask=wm_slot_mask,
+                lesion_mode=lesion_mode,
+                pfc_tonic=pfc_tonic,
             )
-            z_ph = 0.76 * (1.0 - 0.90 * on_t) * z_ph_prev + 0.55 * O_ph
-
-            # --- 2. Working Memory via PAULASpikingLayer + Mongillo STP ---
-            z_slot = z_ph[:, :K].unsqueeze(-1)
-            theta_t = 0.5 * (1.0 + float(np.sin(2.0 * np.pi * tf / 4.0)))
-            I_write = 1.85 * z_slot * sym_t.unsqueeze(1)
-            I_maint = 1.75 * u_stp * x_stp * z_wm + 0.95 * theta_t * torch.relu(u_stp - 0.15)
-            I_inh_wm = 0.60 * I_maint.mean(dim=-1, keepdim=True)
-            I_wm = (I_write + torch.clamp(I_maint - I_inh_wm, min=0.0)).reshape(B, K * A)
-            O_wm_raw = self.wm_layer.step_tick(st_wm, None, t, I_ext=I_wm, clamp_max_s=5.0)
-            O_wm = O_wm_raw.view(B, K, A) * wm_slot_mask
-            st_wm["O"] = O_wm.reshape(B, K * A)
-            u_stp = torch.clamp(0.985 * u_stp + 0.015 * 0.10 + 0.35 * (1.0 - u_stp) * O_wm, 0.05, 0.98)
-            x_stp = torch.clamp(0.88 * x_stp + 0.12 * 1.0 - 0.14 * u_stp * x_stp * O_wm, 0.10, 1.0)
-            z_wm = 0.72 * z_wm + 0.45 * O_wm
-            O_wm_hist[:, t] = O_wm
-
-            # --- 3. Two-Compartment Dendritic NMDA Coincidence via PAULASpikingLayer ---
-            if self.calibrated_spiking:
-                on_3d = on_t.unsqueeze(-1)
-                V_prox = 0.72 * (1.0 - 0.95 * on_3d) * V_prox + 0.28 * 1.65 * sym_t.unsqueeze(1)
-            else:
-                V_prox = 0.72 * V_prox + 0.28 * 1.65 * sym_t.unsqueeze(1)
-            V_dist = 0.80 * V_dist + 0.20 * 2.50 * O_wm
-            non_write = torch.clamp(1.0 - 2.5 * z_slot, min=0.0)
-            if no_coinc:
-                I_nmda = torch.zeros_like(V_dist)
-            else:
-                sig_p = torch.sigmoid(14.0 * (V_prox - 0.20))
-                sig_d = torch.sigmoid(14.0 * (V_dist - 0.14))
-                I_nmda = 2.2 * sig_p * sig_d * non_write
-            d_reset = (0.95 * on_t).expand(B, K * A) if self.calibrated_spiking else None
-            O_D = self.coinc_layer.step_tick(
-                st_D,
-                None,
-                t,
-                I_ext=(I_nmda - 0.24).reshape(B, K * A),
-                reset_mask=d_reset,
-                clamp_max_s=5.0,
-            ).view(B, K, A)
-            O_D_hist[:, t] = O_D
-
-            # --- 4. Spiking R_pool via PAULASpikingLayer ---
-            ph_gate = z_ph[:, ph_idx]
-            d_sum = O_D.sum(dim=2)[:, sl_idx]
-            if self.calibrated_spiking:
-                d_eff = torch.relu(d_sum - float(self.nmda_noise_floor)) * scale_d
-                i_raw = 1.60 * ph_gate * d_eff
-                i_lat = float(self.rel_lat_inh) * (i_raw.sum(dim=1, keepdim=True) - i_raw)
-                I_rel = torch.clamp(i_raw - i_lat, min=0.0)
-                O_rel = rel_layer.step_tick(
-                    st_rel, None, t, I_ext=I_rel - 0.12, reset_mask=0.90 * on_t, clamp_max_s=5.0
-                )
-                z_rel = torch.clamp(0.94 * (1.0 - 0.90 * on_t) * z_rel + 0.85 * O_rel, 0.0, 0.85)
-                d_ph = 0.76 * (1.0 - 0.90 * on_t) * d_ph + 0.24 * ph_gate
-                ph_acc_env = torch.clamp(0.75 * (1.0 - 0.90 * on_t) * ph_acc_env + 0.85 * torch.relu(d_ph - 0.34), 0.0, 1.0)
-            else:
-                I_rel = 0.55 * ph_gate * d_sum
-                O_rel = rel_layer.step_tick(st_rel, None, t, I_ext=I_rel, clamp_max_s=5.0)
-                z_rel = 0.80 * z_rel + 0.20 * (2.0 * O_rel)
-                ph_acc_env = 0.80 * ph_acc_env + 0.20 * (1.25 * ph_gate)
-            O_rel_hist[:, t] = O_rel
-
-            # --- 5. Spiking ACC Error Neurons via PAULASpikingLayer ---
-            if lesion_mode == "no_rel":
-                I_pos = torch.zeros_like(z_rel)
-                I_neg = torch.zeros_like(z_rel)
-            elif self.calibrated_spiking:
-                pred_dyn = pred_base * ph_acc_env
-                err = z_rel - pred_dyn
-                I_pos = 3.2 * ph_acc_env * torch.relu(err - 0.06)
-                I_neg = 3.2 * ph_acc_env * torch.relu(-err - 0.06)
-            else:
-                I_pos = 1.8 * ph_gate * torch.relu(z_rel - pred_base)
-                I_neg = 1.8 * ph_gate * torch.relu(pred_base - z_rel)
-            if self.calibrated_spiking:
-                O_pos = acc_pos_layer.step_tick(
-                    st_pos, None, t, I_ext=I_pos - 0.90 * I_neg - 0.04, reset_mask=0.90 * on_t, clamp_max_s=5.0
-                )
-                O_neg = acc_neg_layer.step_tick(
-                    st_neg, None, t, I_ext=I_neg - 0.90 * I_pos - 0.04, reset_mask=0.90 * on_t, clamp_max_s=5.0
-                )
-            else:
-                O_pos = acc_pos_layer.step_tick(st_pos, None, t, I_ext=I_pos - 0.08, clamp_max_s=5.0)
-                O_neg = acc_neg_layer.step_tick(st_neg, None, t, I_ext=I_neg - 0.08, clamp_max_s=5.0)
-            O_pos_hist[:, t] = O_pos
-            O_neg_hist[:, t] = O_neg
+            O_wm_hist[:, t] = O_all[:, sl_wm].view(B, K, A)
+            O_D_hist[:, t] = O_all[:, sl_co].view(B, K, A)
+            O_rel_hist[:, t] = O_all[:, sl_rel]
+            O_pos_hist[:, t] = O_all[:, sl_ap]
+            O_neg_hist[:, t] = O_all[:, sl_an]
+            O_pfc_hist[:, t] = O_all[:, sl_pfc]
 
         rel_counts = O_rel_hist.sum(dim=1)
         acc_tot = (O_pos_hist + O_neg_hist).sum(dim=(1, 2))
@@ -6035,8 +6851,10 @@ class SpikingCognitivePAULACircuit:
             "O_rel": O_rel_hist,
             "O_acc_pos": O_pos_hist,
             "O_acc_neg": O_neg_hist,
+            "O_pfc": O_pfc_hist,
             "rel_spike_counts": rel_counts,
             "acc_spike_total": acc_tot,
+            "pfc_m_stress": float(st["M_vector"][:, sl_pfc, 0].mean().item()),
         }
 
     @torch.no_grad()
@@ -6184,9 +7002,10 @@ class SpikingCognitivePAULACircuit:
         P_sz = self.pfc_pool_size
         N_tot = int(O_st.shape[0])
 
-        # Spiking PFC mutually-inhibitory attractor pools hosted on genuine PAULASpikingLayer
-        st_pfc = self.pfc_layer.init_tick_state(1)
-        st_pfc["S"].view(K_p, P_sz)[0, :] = 0.65
+        # Spiking PFC mutually-inhibitory attractor pools hosted directly inside self.connectome
+        st_stream = self.connectome.init_state(1)
+        sl_pfc = self.connectome.slices["pfc"]
+        st_stream["S"][:, sl_pfc].view(K_p, P_sz)[0, :] = 0.65
         pfc_rate = torch.zeros((K_p,), dtype=torch.float32, device=self.device)
         pfc_rate[0] = 1.0
 
@@ -6197,11 +7016,11 @@ class SpikingCognitivePAULACircuit:
             dtype=torch.float32,
             device=self.device,
         )
-        m_stress = 0.0
 
         auroc_curve: List[float] = []
         err_curve: List[float] = []
         stress_curve: List[float] = []
+        T_trial = int(O_st.shape[1])
 
         for t in range(N_tot):
             blk = min(len(block_rules) - 1, t // max(1, int(block_len)))
@@ -6220,39 +7039,29 @@ class SpikingCognitivePAULACircuit:
             )
             auroc_curve.append(float(auc_t))
 
-            # 2. Trial execution -> real ACC_err spikes & continuous PAULA M_stress update
+            # 2. Single-clock unified connectome trial (WM + NMDA + R_pool + ACC -> W_mod -> PFC M_vector & attractor)
             res_t = self.run_spiking_trial(
-                O_st[t : t + 1], on_st[t : t + 1], n_rel=3, active_pfc_rule=act_rule, w_pfc_to_rel=W_pfc_to_rel
+                O_st[t : t + 1],
+                on_st[t : t + 1],
+                n_rel=3,
+                active_pfc_rule=act_rule,
+                w_pfc_to_rel=W_pfc_to_rel,
+                lesion_mode=lesion_mode,
+                conn_state=st_stream,
+                tick_offset=t * T_trial,
+                pfc_tonic=0.42,
             )
             acc_mag = float(res_t["acc_spike_total"].mean().item()) / (6.0 if self.calibrated_spiking else 12.0)
             err_curve.append(acc_mag)
-            if lesion_mode == "no_acc_m_stress":
-                m_stress = 0.0
-            else:
-                m_stress = 0.65 * m_stress + 0.35 * acc_mag
+            m_stress = 0.0 if lesion_mode == "no_acc_m_stress" else float(res_t["pfc_m_stress"])
             stress_curve.append(m_stress)
 
-            # 3. Spiking PFC Model-H attractor rollout via PAULASpikingLayer (12 ticks, continuous M_stress destabilization)
-            pool_spk_sum = torch.zeros((K_p,), dtype=torch.float32, device=self.device)
-            st_pfc["O"].zero_()
-            sfa_gain = 0.20 + 2.40 * m_stress
-            for tt in range(12):
-                r_prev = st_pfc["O"].view(K_p, P_sz).mean(dim=1)
-                tot_r = r_prev.sum()
-                I_self = 0.65 * r_prev.unsqueeze(1)
-                I_cross = 0.90 * (tot_r - r_prev).unsqueeze(1)
-                I_tonic = 0.42 + 0.12 * m_stress
-                I_net = (I_tonic + I_self - I_cross).expand(K_p, P_sz).reshape(1, K_p * P_sz)
-                O_pfc_flat = self.pfc_layer.step_tick(
-                    st_pfc, None, t * 12 + tt, I_ext=I_net, sfa_scale=sfa_gain, clamp_max_s=4.0
-                )
-                pool_spk_sum += O_pfc_flat.view(K_p, P_sz).sum(dim=1)
-            st_pfc["a_sfa"].mul_(0.85)
+            pool_spk_sum = res_t["O_pfc"][:, -12:, :].view(1, 12, K_p, P_sz).sum(dim=(0, 1, 3))
             tot_pfc_spk = float(pool_spk_sum.sum().item())
             if tot_pfc_spk > 1e-6:
                 pfc_rate = pool_spk_sum / tot_pfc_spk
 
-            # 4. Continuous three-factor spiking ACC -> PFC weight update (smooth NM gain, ZERO if-branches)
+            # 3. Continuous three-factor spiking ACC -> PFC weight update (smooth NM gain, ZERO if-branches)
             nm = 1.0 + 4.5 * m_stress
             err_dir = (res_t["O_acc_pos"].mean(dim=(0, 1)) - res_t["O_acc_neg"].mean(dim=(0, 1))).unsqueeze(0)
             if self.calibrated_spiking:
@@ -7035,14 +7844,16 @@ class SpikingHippocampalPAULAGraph:
 
 
 class PurePAULAHippocampalCircuit:
-    """100% Pure PAULASpikingLayer Hippocampal CA3 + 2-Compartment Larkum BAC Planning Circuit.
+    """100% Unified Single-Clock PAULAConnectome Hippocampal CA3 + 2-Compartment Larkum BAC Planning Circuit.
 
-    Every spiking neuron population is a genuine PAULASpikingLayer instance driven via `step_tick`:
-      - `ca3_rev_layer`: Reverse theta goal-wave CA3 sheet
-      - `ca3_fwd_layer`: Forward 2-compartment Larkum BAC planning CA3 sheet
-      - `ca3_auto_layer`: Auto-associative CA3 attractor sheet for spontaneous SWR noise ignition
-      - `goal_det_layer`: Physical PAULA goal-detector coincidence readout neuron
-      - `obs_gaba_layer`: Spiking GABAergic obstacle suppression interneuron sheet
+    Every spiking neuron population lives as an anatomical slice inside ONE `self.connectome: PAULAConnectome`
+    stepping synchronously on ONE global clock (`step_tick`), with zero Python inter-layer glue:
+      - `connectome.slices["obs_gaba"]`: Spiking GABAergic obstacle suppression interneuron sheet (`W_inh -> ca3_rev/ca3_fwd`)
+      - `connectome.slices["ca3_rev"]`: Reverse theta goal-wave CA3 sheet (`W_apical -> ca3_fwd`)
+      - `connectome.slices["ca3_fwd"]`: Forward 2-compartment Larkum BAC planning CA3 sheet (`W_exc -> goal_det`)
+      - `connectome.slices["ca3_auto"]`: Auto-associative CA3 attractor sheet (`W_exc -> ca3_fwd` during SWR)
+      - `connectome.slices["goal_det"]`: Physical PAULA goal-detector coincidence readout neuron
+      - Optional `connectome.slices["sym"]`: Stage-2 Symbolic Assembly slice wired directly into CA3 (`attach_stage2_substrate`)
       - Zero sigmoid/RMSProp/autograd, zero topk/kwta/median/batch k-NN, zero inline LIF stand-ins
       - 0%-data spontaneous CA3 SWR sleep replay with Bi-Poo asymmetric STDP into neocortical W_ctx
     """
@@ -7060,8 +7871,11 @@ class PurePAULAHippocampalCircuit:
         self.seed = int(seed)
         self.device = device if device is not None else torch.device("cpu")
         self.off = 1.0 - torch.eye(self.A, dtype=torch.float32, device=self.device)
+        self._eye = torch.eye(self.A, dtype=torch.float32, device=self.device)
+        self.sym_dim: int = 0
+        self.W_sym_proj: Optional[torch.Tensor] = None
 
-        rev_cfg = PAULASpikingConfig(
+        self._rev_cfg = PAULASpikingConfig(
             lambda_param=3.0,
             r_base=0.45,
             b_base=0.65,
@@ -7078,7 +7892,7 @@ class PurePAULAHippocampalCircuit:
             n_branches=1,
             use_rust_kernel=False,
         )
-        fwd_cfg = PAULASpikingConfig(
+        self._fwd_cfg = PAULASpikingConfig(
             lambda_param=3.6,
             r_base=0.48,
             b_base=0.68,
@@ -7095,7 +7909,7 @@ class PurePAULAHippocampalCircuit:
             n_branches=1,
             use_rust_kernel=False,
         )
-        auto_cfg = PAULASpikingConfig(
+        self._auto_cfg = PAULASpikingConfig(
             lambda_param=3.0,
             r_base=0.42,
             b_base=0.65,
@@ -7110,7 +7924,7 @@ class PurePAULAHippocampalCircuit:
             n_branches=1,
             use_rust_kernel=False,
         )
-        gdet_cfg = PAULASpikingConfig(
+        self._gdet_cfg = PAULASpikingConfig(
             lambda_param=3.5,
             r_base=0.36,
             b_base=0.50,
@@ -7122,7 +7936,7 @@ class PurePAULAHippocampalCircuit:
             n_branches=1,
             use_rust_kernel=False,
         )
-        obs_cfg = PAULASpikingConfig(
+        self._obs_cfg = PAULASpikingConfig(
             lambda_param=2.5,
             r_base=0.35,
             b_base=0.55,
@@ -7135,27 +7949,78 @@ class PurePAULAHippocampalCircuit:
             use_rust_kernel=False,
         )
 
-        self.ca3_rev_layer = PAULASpikingLayer(self.A, self.A, cfg=rev_cfg, learn_weights=False, seed=self.seed + 11, device=self.device)
-        self.ca3_fwd_layer = PAULASpikingLayer(self.A, self.A, cfg=fwd_cfg, learn_weights=False, seed=self.seed + 12, device=self.device)
-        self.ca3_auto_layer = PAULASpikingLayer(self.A, self.A, cfg=auto_cfg, learn_weights=False, seed=self.seed + 13, device=self.device)
-        self.goal_det_layer = PAULASpikingLayer(self.A, 1, cfg=gdet_cfg, learn_weights=False, seed=self.seed + 14, device=self.device)
-        self.obs_gaba_layer = PAULASpikingLayer(self.A, self.A, cfg=obs_cfg, learn_weights=False, seed=self.seed + 15, device=self.device)
-        self.goal_det_layer.u_i_info.zero_()
-        self.goal_det_layer._dirty_bins = True
-        self.obs_gaba_layer.u_i_info.copy_(torch.eye(self.A, dtype=torch.float32, device=self.device))
-        self.obs_gaba_layer._dirty_bins = True
-
+        self._build_connectome(sym_dim=0)
         self.reset_synapses()
 
+    def _build_connectome(self, *, sym_dim: int = 0, sym_cfg: Optional[PAULASpikingConfig] = None) -> None:
+        regions: List[Tuple[str, int, PAULASpikingConfig]] = []
+        if sym_dim > 0 and sym_cfg is not None:
+            regions.append(("sym", int(sym_dim), sym_cfg))
+        regions.extend([
+            ("obs_gaba", self.A, self._obs_cfg),
+            ("ca3_rev", self.A, self._rev_cfg),
+            ("ca3_fwd", self.A, self._fwd_cfg),
+            ("ca3_auto", self.A, self._auto_cfg),
+            ("goal_det", 1, self._gdet_cfg),
+        ])
+        self.sym_dim = int(sym_dim)
+        self.connectome = PAULAConnectome(regions, seed=self.seed, device=self.device)
+
+        sl_obs = self.connectome.slices["obs_gaba"]
+        sl_rev = self.connectome.slices["ca3_rev"]
+        sl_fwd = self.connectome.slices["ca3_fwd"]
+        sl_auto = self.connectome.slices["ca3_auto"]
+
+        # Synaptic alpha/trace & centering configuration per hippocampal region
+        for sl_r in (sl_rev, sl_fwd, sl_auto):
+            self.connectome.use_z_trace[sl_r] = True
+            self.connectome.z_decay[sl_r] = 0.80
+            self.connectome.center_f_avg[sl_r] = True
+        self.connectome.use_z_trace[sl_obs] = True
+        self.connectome.z_decay[sl_obs] = 0.65
+        self.connectome.center_f_avg[sl_obs] = True
+
+        # Apical NMDA compartment on ca3_fwd fed by ca3_rev axonal spikes
+        self.connectome.apical_decay[sl_fwd] = 0.96
+        self.connectome.apical_mod_gain[sl_fwd] = 4.5
+
+        # Direct anatomical inhibitory & apical projections inside unified connectome
+        self.connectome.connect_regions("obs_gaba", "ca3_rev", 1.80 * self._eye, kind="inh")
+        self.connectome.connect_regions("obs_gaba", "ca3_fwd", 1.80 * self._eye, kind="inh")
+        self.connectome.connect_regions("ca3_rev", "ca3_fwd", 0.24 * self._eye, kind="apical")
+        self.connectome.connect_regions("ca3_auto", "ca3_fwd", 1.50 * self._eye, kind="exc")
+
+        if self.sym_dim > 0 and self.sym_dim == self.A:
+            self.connectome.connect_regions("sym", "ca3_fwd", 1.35 * self._eye, kind="exc")
+
+    def attach_stage2_substrate(self, substrate: "SymbolicAssemblyPAULASubstrate") -> None:
+        """Fuse Stage-2 symbolic assembly population directly into the hippocampal PAULAConnectome."""
+        sym_cfg = (
+            substrate.connectome.region_cfgs["sym"]
+            if substrate.connectome is not None
+            else self._auto_cfg
+        )
+        self.W_sym_proj = substrate.W_sym.detach().clone()
+        self._build_connectome(sym_dim=int(substrate.n_assemblies), sym_cfg=sym_cfg)
+        if substrate.connectome is not None:
+            sl_s_src = substrate.connectome.slices["sym"]
+            sl_s_dst = self.connectome.slices["sym"]
+            self.connectome.F_avg[sl_s_dst].copy_(substrate.connectome.F_avg[sl_s_src])
+        self._sync_layer_synapses()
+
     def _sync_layer_synapses(self) -> None:
-        self.ca3_rev_layer.F_avg.copy_(self.F_avg)
-        self.ca3_fwd_layer.F_avg.copy_(self.F_avg)
-        self.ca3_auto_layer.F_avg.copy_(self.F_avg)
-        self.ca3_rev_layer.W_rec = self.W_rev * 3.10 + self.W_auto * 0.25
-        self.ca3_fwd_layer.W_rec = self.W_fwd * 2.85 + self.W_auto * 0.40
-        self.ca3_auto_layer.W_rec = self.W_auto * 4.20
-        self.obs_gaba_layer.F_avg.copy_(self.F_avg)
-        self.obs_gaba_layer.W_rec = self.W_auto * (0.80 * self.g_syn)
+        sl_obs = self.connectome.slices["obs_gaba"]
+        sl_rev = self.connectome.slices["ca3_rev"]
+        sl_fwd = self.connectome.slices["ca3_fwd"]
+        sl_auto = self.connectome.slices["ca3_auto"]
+
+        for sl_r in (sl_obs, sl_rev, sl_fwd, sl_auto):
+            self.connectome.F_avg[sl_r].copy_(self.F_avg)
+
+        self.connectome.connect_regions("ca3_rev", "ca3_rev", (self.W_rev * 3.10 + self.W_auto * 0.25) * self.g_syn, kind="exc")
+        self.connectome.connect_regions("ca3_fwd", "ca3_fwd", (self.W_fwd * 2.85 + self.W_auto * 0.40) * self.g_syn, kind="exc")
+        self.connectome.connect_regions("ca3_auto", "ca3_auto", (self.W_auto * 4.20) * self.g_syn, kind="exc")
+        self.connectome.connect_regions("obs_gaba", "obs_gaba", self.W_auto * (0.50 * self.g_syn), kind="exc")
 
     def reset_synapses(self) -> None:
         self.W_auto = torch.zeros((self.A, self.A), dtype=torch.float32, device=self.device)
@@ -7234,23 +8099,6 @@ class PurePAULAHippocampalCircuit:
         }
 
     @torch.no_grad()
-    def _spiking_obs_gaba(self, O_obs: Optional[torch.Tensor], k_act: float) -> Optional[torch.Tensor]:
-        if O_obs is None:
-            return None
-        ov = O_obs.to(device=self.device, dtype=torch.float32)
-        if ov.ndim == 1:
-            ov = ov.unsqueeze(0)
-        Bo = int(ov.shape[0])
-        st_obs = self.obs_gaba_layer.init_tick_state(Bo)
-        obs_acc = torch.zeros((Bo, self.A), dtype=torch.float32, device=self.device)
-        for t_o in range(6):
-            o_spk = self.obs_gaba_layer.step_tick(
-                st_obs, ov, t_o, center_rec_f_avg=True, k_est=k_act, g_rec=1.0
-            )
-            obs_acc = obs_acc + o_spk
-        return torch.clamp(obs_acc * 0.45, 0.0, 1.5)
-
-    @torch.no_grad()
     def run_spiking_plan(
         self,
         O_start: torch.Tensor,
@@ -7261,76 +8109,127 @@ class PurePAULAHippocampalCircuit:
         T_plan: int = 72,
         lesion_mode: Optional[str] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Pure PAULASpikingLayer reverse theta goal wave + 2-compartment Larkum BAC forward planning."""
+        """Single unified PAULAConnectome simulation: reverse theta -> apical NMDA -> forward BAC -> goal_det."""
         B, A = O_start.shape
         O_s = O_start.to(device=self.device, dtype=torch.float32)
         O_g = O_goal.to(device=self.device, dtype=torch.float32)
         k_act = float(torch.clamp(self.F_avg.sum(), min=2.0).item())
-        obs_gaba = None if (O_obs is None or lesion_mode == "no_obs_gaba") else self._spiking_obs_gaba(O_obs, k_act)
-        if obs_gaba is not None and obs_gaba.shape[0] == 1 and B > 1:
-            obs_gaba = obs_gaba.expand(B, -1)
-        obs_inh = (2.8 * obs_gaba) if obs_gaba is not None else None
+        k_reg = torch.full((self.connectome.R,), k_act, dtype=torch.float32, device=self.device)
 
-        # Phase 1: Pure PAULASpikingLayer Reverse Theta Goal Wave -> Leaky Apical NMDA Calcium Trace
-        V_apical = torch.zeros((B, A), dtype=torch.float32, device=self.device)
-        O_rev_seq = torch.zeros((int(T_rev), B, A), dtype=torch.float32, device=self.device)
-        if int(T_rev) > 0 and lesion_mode not in ("no_reverse", "no_nmda_gating"):
-            st_rev = self.ca3_rev_layer.init_tick_state(B)
-            for t in range(int(T_rev)):
-                I_th = 0.12 * (float(t) / float(max(1, int(T_rev))))
-                O_cur = self.ca3_rev_layer.step_tick(
-                    st_rev,
-                    None,
-                    t,
-                    I_ext=1.60 * O_g - I_th,
-                    I_inh_ext=obs_inh,
-                    rec_trace_decay=0.80,
-                    center_rec_f_avg=True,
-                    k_est=k_act,
-                    g_rec=self.g_syn,
-                )
-                V_apical = torch.clamp(0.96 * V_apical + 0.24 * O_cur, 0.0, 1.0)
-                O_rev_seq[t] = O_cur
-
-        # Phase 2: Pure PAULASpikingLayer Forward 2-Compartment Larkum BAC Planning + Goal Detector
-        st_fwd = self.ca3_fwd_layer.init_tick_state(B)
-        st_gd = self.goal_det_layer.init_tick_state(B)
-        O_plan_seq = torch.zeros((int(T_plan), B, A), dtype=torch.float32, device=self.device)
-        O_gdet_seq = torch.zeros((int(T_plan), B), dtype=torch.float32, device=self.device)
-        first_hit_t = torch.full((B,), -1.0, dtype=torch.float32, device=self.device)
+        sl_obs = self.connectome.slices["obs_gaba"]
+        sl_rev = self.connectome.slices["ca3_rev"]
+        sl_fwd = self.connectome.slices["ca3_fwd"]
+        sl_auto = self.connectome.slices["ca3_auto"]
+        sl_gd = self.connectome.slices["goal_det"]
 
         g_mask = O_g * (1.0 - O_s)
         g_denom = torch.clamp(g_mask.sum(dim=1, keepdim=True), min=1.0)
-        no_nmda = int(T_rev) == 0 or lesion_mode in ("no_reverse", "no_nmda_gating")
-        w_ov = torch.zeros_like(self.W_fwd) if lesion_mode == "no_fwd" else None
-        g_fwd = (1.12 * self.g_syn) if int(T_rev) == 0 else self.g_syn
+        # Wire goal_det synapse directly into W_exc when batch goal is shared; preserve per-sample mask when goals vary
+        g_uniform = bool((g_mask - g_mask[:1]).abs().max().item() < 1e-6)
+        w_gd_col = (2.2 * g_mask[0] / g_denom[0]).unsqueeze(1) if g_uniform else torch.zeros((A, 1), dtype=torch.float32, device=self.device)
+        self.connectome.connect_regions("ca3_fwd", "goal_det", w_gd_col, kind="exc")
 
-        for t in range(int(T_plan)):
-            ap_g = None if no_nmda else (4.5 * V_apical)
-            O_cur = self.ca3_fwd_layer.step_tick(
-                st_fwd,
-                None,
-                t,
-                I_ext=(1.35 * O_s if t < 3 else None),
-                I_inh_ext=obs_inh,
-                apical_gain=ap_g,
-                rec_trace_decay=0.80,
-                center_rec_f_avg=True,
-                k_est=k_act,
-                g_rec=g_fwd,
-                W_rec_override=w_ov,
-            )
-            O_plan_seq[t] = O_cur
-            if t >= 1:
-                g_in = ((O_cur * g_mask).sum(dim=1, keepdim=True) / g_denom) * 2.2
-                o_gd = self.goal_det_layer.step_tick(st_gd, None, t, I_ext=g_in).squeeze(1)
-                O_gdet_seq[t] = o_gd
-                first_hit_t = torch.where((o_gd > 0.5) & (first_hit_t < 0.0), torch.full_like(first_hit_t, float(t)), first_hit_t)
+        st = self.connectome.init_state(B)
+        I_ext = torch.zeros((B, self.connectome.N), dtype=torch.float32, device=self.device)
+
+        if O_obs is not None and lesion_mode != "no_obs_gaba":
+            ov = O_obs.to(device=self.device, dtype=torch.float32)
+            if ov.ndim == 1:
+                ov = ov.unsqueeze(0)
+            if ov.shape[0] == 1 and B > 1:
+                ov = ov.expand(B, -1)
+            I_ext[:, sl_obs] = 1.25 * ov
+
+        tr_n = max(0, int(T_rev))
+        tp_n = max(0, int(T_plan))
+        no_rev = tr_n == 0 or lesion_mode in ("no_reverse", "no_nmda_gating")
+        no_nmda = tr_n == 0 or lesion_mode in ("no_reverse", "no_nmda_gating")
+
+        # Temporarily hold auto->fwd silent during planning (used during SWR sleep)
+        w_auto_fwd_saved = self.connectome.W_exc[sl_auto, sl_fwd].clone()
+        self.connectome.W_exc[sl_auto, sl_fwd].zero_()
+        w_ov = None
+        if lesion_mode == "no_fwd":
+            w_ov = self.connectome.W_exc.clone()
+            w_ov[sl_fwd, sl_fwd].zero_()
+
+        O_rev_seq = torch.zeros((tr_n, B, A), dtype=torch.float32, device=self.device)
+        O_plan_seq = torch.zeros((tp_n, B, A), dtype=torch.float32, device=self.device)
+        O_gdet_seq = torch.zeros((tp_n, B), dtype=torch.float32, device=self.device)
+        first_hit_t = torch.full((B,), -1.0, dtype=torch.float32, device=self.device)
+        V_apical_peak = torch.zeros((B, A), dtype=torch.float32, device=self.device)
+
+        rec_scale = torch.ones((1, self.connectome.N), dtype=torch.float32, device=self.device)
+        if tr_n == 0:
+            rec_scale[:, sl_fwd] = 1.12
+
+        # Freeze apical NMDA peak during forward planning phase via apical_decay = 1.0 after theta wave ends
+        saved_ap_decay = float(self.connectome.apical_decay[sl_fwd].mean().item())
+        self.connectome.apical_decay[sl_fwd] = 0.96
+
+        T_total = tr_n + tp_n
+        for t_glob in range(T_total):
+            if t_glob < tr_n:
+                if not no_rev:
+                    I_th = 0.12 * (float(t_glob) / float(max(1, tr_n)))
+                    I_ext[:, sl_rev] = 1.60 * O_g - I_th
+                else:
+                    I_ext[:, sl_rev] = 0.0
+                I_ext[:, sl_fwd] = 0.0
+                I_ext[:, sl_gd] = 0.0
+                O_all = self.connectome.step_tick(
+                    st,
+                    t_glob,
+                    I_ext=I_ext,
+                    W_exc_override=w_ov,
+                    disable_apical=no_rev,
+                    k_est_by_region=k_reg,
+                )
+                if not no_rev:
+                    O_rev_seq[t_glob] = O_all[:, sl_rev]
+                    V_apical_peak = st["V_apical"][:, sl_fwd].clone()
+            else:
+                tf = t_glob - tr_n
+                if tf == 0:
+                    I_ext[:, sl_rev] = 0.0
+                    self.connectome.apical_decay[sl_fwd] = 1.0
+                I_ext[:, sl_fwd] = (1.35 * O_s) if tf < 3 else 0.0
+                if (not g_uniform) and tf >= 1:
+                    I_ext[:, sl_gd] = ((st["O"][:, sl_fwd] * g_mask).sum(dim=1, keepdim=True) / g_denom) * 2.2
+                else:
+                    I_ext[:, sl_gd] = 0.0
+                O_all = self.connectome.step_tick(
+                    st,
+                    t_glob,
+                    I_ext=I_ext,
+                    rec_scale=rec_scale,
+                    W_exc_override=w_ov,
+                    disable_apical=no_nmda,
+                    k_est_by_region=k_reg,
+                )
+                if tf == 0:
+                    st["S"][:, sl_rev] = 0.0
+                    st["O"][:, sl_rev] = 0.0
+                    st["z_syn"][:, sl_rev] = 0.0
+                    V_apical_peak = st["V_apical"][:, sl_fwd].clone()
+                O_plan_seq[tf] = O_all[:, sl_fwd]
+                if tf >= 1:
+                    o_gd = O_all[:, sl_gd].squeeze(1)
+                    O_gdet_seq[tf] = o_gd
+                    first_hit_t = torch.where(
+                        (o_gd > 0.5) & (first_hit_t < 0.0),
+                        torch.full_like(first_hit_t, float(tf)),
+                        first_hit_t,
+                    )
+
+        # Restore connectome state cleanly
+        self.connectome.apical_decay[sl_fwd] = saved_ap_decay
+        self.connectome.W_exc[sl_auto, sl_fwd] = w_auto_fwd_saved
 
         return {
             "O_rev_seq": O_rev_seq,
             "O_plan_seq": O_plan_seq,
-            "V_apical": V_apical,
+            "V_apical": V_apical_peak,
             "O_gdet_seq": O_gdet_seq,
             "first_hit_t": first_hit_t,
             "goal_spikes": O_gdet_seq.sum(dim=0),
@@ -7345,47 +8244,45 @@ class PurePAULAHippocampalCircuit:
         lr_swr: float = 0.45,
         seed: Optional[int] = None,
     ) -> Dict[str, float]:
-        """0%-data spontaneous SWR sleep replay on PAULASpikingLayer sheets + Bi-Poo STDP into W_ctx."""
+        """0%-data spontaneous SWR sleep replay on unified PAULAConnectome + Bi-Poo STDP into W_ctx."""
         rng = torch.Generator(device="cpu").manual_seed(self.seed + 777 if seed is None else int(seed))
         B, A = int(n_episodes), self.A
         k_act = float(torch.clamp(self.F_avg.sum(), min=2.0).item())
+        k_reg = torch.full((self.connectome.R,), k_act, dtype=torch.float32, device=self.device)
         noise_seed = (torch.rand((B, A), generator=rng) < (4.0 / float(max(1, A)))).to(device=self.device, dtype=torch.float32)
 
-        # Stage 1: Spontaneous noise -> PAULASpikingLayer CA3 attractor settling
-        st_auto = self.ca3_auto_layer.init_tick_state(B)
-        st_auto["O"] = noise_seed
+        sl_auto = self.connectome.slices["ca3_auto"]
+        sl_fwd = self.connectome.slices["ca3_fwd"]
+        st = self.connectome.init_state(B)
+        st["O"][:, sl_auto] = noise_seed
+
+        # Single continuous clock: ticks 0..13 ca3_auto attractor settling, ticks 14..14+T_swr-1 ca3_auto->ca3_fwd SWR
+        w_auto_fwd_saved = self.connectome.W_exc[sl_auto, sl_fwd].clone()
+        self.connectome.W_exc[sl_auto, sl_fwd].zero_()
         O_start = torch.zeros((B, A), dtype=torch.float32, device=self.device)
         for t in range(14):
-            O_cur = self.ca3_auto_layer.step_tick(
-                st_auto,
-                None,
-                t,
-                rec_trace_decay=0.80,
-                center_rec_f_avg=True,
-                k_est=k_act,
-                g_rec=self.g_syn,
-            )
+            O_all = self.connectome.step_tick(st, t, k_est_by_region=k_reg, disable_apical=True)
             if t >= 9:
-                O_start = torch.clamp(O_start + O_cur, 0.0, 1.0)
+                O_start = torch.clamp(O_start + O_all[:, sl_auto], 0.0, 1.0)
 
-        # Stage 2: Autonomous forward SWR wave on ca3_fwd_layer + Bi-Poo STDP into cortical W_ctx
-        st_swr = self.ca3_fwd_layer.init_tick_state(B)
-        st_swr["O"] = O_start.clone()
-        st_swr["z_rec"] = O_start.clone()
+        self.connectome.W_exc[sl_auto, sl_fwd] = w_auto_fwd_saved
+        st["O"][:, sl_auto].zero_()
+        st["S"][:, sl_auto].zero_()
+        st["z_syn"][:, sl_auto].zero_()
+        st["O"][:, sl_fwd] = O_start.clone()
+        st["z_syn"][:, sl_fwd] = O_start.clone()
         hist: List[torch.Tensor] = [O_start.clone()]
         e_pre = torch.zeros((B, A), dtype=torch.float32, device=self.device)
         dW_tc = torch.zeros_like(self.W_ctx)
         n_act = 0
-        for t in range(int(T_swr)):
-            O_cur = self.ca3_fwd_layer.step_tick(
-                st_swr,
-                None,
-                t,
-                rec_trace_decay=0.80,
-                center_rec_f_avg=True,
-                k_est=k_act,
-                g_rec=1.10 * self.g_syn,
+        rec_scale = torch.ones((1, self.connectome.N), dtype=torch.float32, device=self.device)
+        rec_scale[:, sl_fwd] = 1.10
+
+        for t_s in range(int(T_swr)):
+            O_all = self.connectome.step_tick(
+                st, 14 + t_s, rec_scale=rec_scale, k_est_by_region=k_reg, disable_apical=True
             )
+            O_cur = O_all[:, sl_fwd]
             if len(hist) >= 3:
                 e_pre = 0.94 * e_pre + hist[-3]
                 active = (e_pre.sum(dim=1) >= 2.0) & (O_cur.sum(dim=1) >= 2.0)
