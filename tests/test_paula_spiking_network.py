@@ -2624,8 +2624,18 @@ def test_pure_paula_hippocampal_circuit_full_suite():
 
 
 def test_forensic_purity_static_audit():
-    """Verify removed ML shortcuts, snapshot caches, and external monitors stay absent from paula_spiking_network.py."""
+    """Verify 100% genuine PAULASpikingLayer subcircuits and zero banned ML/LIF shortcuts via AST & runtime checks."""
+    import ast
     from pathlib import Path
+    import torch
+    from frontier_lab.paula_spiking_network import (
+        PAULASpikingConfig,
+        PAULASpikingLayer,
+        PAULASpikingNetwork,
+        PurePAULAHippocampalCircuit,
+        SpikingCognitivePAULACircuit,
+        SymbolicAssemblyPAULASubstrate,
+    )
 
     src_path = Path(__file__).resolve().parents[1] / "frontier_lab" / "paula_spiking_network.py"
     src = src_path.read_text(encoding="utf-8")
@@ -2636,9 +2646,246 @@ def test_forensic_purity_static_audit():
         "_sleep_anchor_mask",
         "_is_same_concept",
         "feats_raw.mean(dim=0)",
+        "_lcne_S",
+        "_lcne_a",
+        "_lcne_fam",
+        "0.93 ** t",
     )
     found = [tok for tok in banned if tok in src]
     assert not found, f"Forensic audit failed: found banned tokens {found} in paula_spiking_network.py"
+
+    # AST audit of method bodies
+    tree = ast.parse(src)
+
+    def _find_class(cname: str) -> ast.ClassDef:
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == cname:
+                return node
+        raise AssertionError(f"Missing class {cname}")
+
+    def _find_method(cls_node: ast.ClassDef, mname: str) -> ast.FunctionDef:
+        for node in cls_node.body:
+            if isinstance(node, ast.FunctionDef) and node.name == mname:
+                return node
+        raise AssertionError(f"Missing method {cls_node.name}.{mname}")
+
+    def _called_attr_names(node: ast.AST) -> set[str]:
+        out: set[str] = set()
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                fn = sub.func
+                if isinstance(fn, ast.Attribute):
+                    out.add(fn.attr)
+                elif isinstance(fn, ast.Name):
+                    out.add(fn.id)
+        return out
+
+    def _assigned_var_names(node: ast.AST) -> set[str]:
+        out: set[str] = set()
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                out.add(sub.id)
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+                out.add(sub.target.id)
+        return out
+
+    # 1. Zero Python if-orchestrator calls to commit_hlop_working / sleep_replay_consolidation in train_step_online
+    net_cls = _find_class("PAULASpikingNetwork")
+    tso_fn = _find_method(net_cls, "train_step_online")
+    tso_calls = _called_attr_names(tso_fn)
+    assert "commit_hlop_working" not in tso_calls
+    assert "sleep_replay_consolidation" not in tso_calls
+
+    # 2. Zero torch.topk or inline LIF vars inside SymbolicAssemblyPAULASubstrate._spiking_ei_discretize
+    sym_cls = _find_class("SymbolicAssemblyPAULASubstrate")
+    ei_fn = _find_method(sym_cls, "_spiking_ei_discretize")
+    assert "topk" not in _called_attr_names(ei_fn)
+    assert not ({"S_sym", "ref_sym"} & _assigned_var_names(ei_fn))
+
+    # 3. Zero inline LIF vars inside PurePAULAHippocampalCircuit
+    hip_cls = _find_class("PurePAULAHippocampalCircuit")
+    assert not ({"S_r", "S_f", "ref_r", "ref_f", "S_gdet", "S_swr", "ref_swr"} & _assigned_var_names(hip_cls))
+
+    # 4. Zero inline LIF vars inside SpikingCognitivePAULACircuit
+    cog_cls = _find_class("SpikingCognitivePAULACircuit")
+    assert not ({"S_ph", "S_wm", "S_cc", "S_rel", "S_pfc"} & _assigned_var_names(cog_cls))
+
+    # Runtime isinstance(..., PAULASpikingLayer) checks across all brain subcircuits
+    net = PAULASpikingNetwork(8, [16], 4, cfg=PAULASpikingConfig(hlop_online_streaming=True, auto_sleep_enabled=True))
+    assert isinstance(net.lcne_layer, PAULASpikingLayer)
+
+    sub = SymbolicAssemblyPAULASubstrate(8, h_sens=16, n_assemblies=24, k_asm=3, merge_dim=16, spiking_ei_stage2=True)
+    assert isinstance(sub.sym_layer, PAULASpikingLayer)
+
+    hip = PurePAULAHippocampalCircuit(32, k_est=4.0)
+    for attr in ("ca3_rev_layer", "ca3_fwd_layer", "ca3_auto_layer", "goal_det_layer", "obs_gaba_layer"):
+        assert isinstance(getattr(hip, attr), PAULASpikingLayer), f"hip.{attr} is not a PAULASpikingLayer"
+
+    cog = SpikingCognitivePAULACircuit(sub)
+    for attr in (
+        "phase_layer",
+        "wm_layer",
+        "coinc_layer",
+        "rel_layer_3",
+        "rel_layer_6",
+        "acc_pos_layer_3",
+        "acc_neg_layer_3",
+        "acc_pos_layer_6",
+        "acc_neg_layer_6",
+        "pfc_layer",
+    ):
+        assert isinstance(getattr(cog, attr), PAULASpikingLayer), f"cog.{attr} is not a PAULASpikingLayer"
+
+
+def test_step_tick_vanilla_parity_all_plasticity_modes():
+    """Verify exact (< 1e-5) step_tick_vanilla vs neuron.Neuron.tick parity across all modes & fixes."""
+    torch = pytest.importorskip("torch")
+    os.environ["PAULA_DISABLE_RUST"] = "1"
+    from neuron.neuron import Neuron, NeuronParameters
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+
+    def _run_parity(
+        *,
+        in_dim: int,
+        out_dim: int,
+        delays: list[int],
+        mode: str,
+        init_w_val: float,
+        mod_scale_stress: float,
+        mod_scale_reward: float,
+        metaplastic: bool = False,
+        weight_decay_tau: float = 0.0,
+        seed: int = 42,
+    ) -> float:
+        T = 14
+        rng = np.random.default_rng(seed)
+        cfg = PAULASpikingConfig(
+            delta_decay=0.92,
+            beta_avg=0.95,
+            c=3,
+            lambda_param=6.0,
+            p=1.0,
+            r_base=0.45,
+            b_base=0.95,
+            gamma=(0.90, 0.92),
+            w_r=(-0.05, 0.02),
+            w_b=(-0.05, 0.02),
+            w_tref=(-2.0, 2.0),
+            eta_post=0.04,
+            lr_error=0.05,
+            plasticity_mode=mode,
+            rh_decay=0.05,
+            nm_plasticity_kappa=1.0,
+            metaplastic_consolidation=metaplastic,
+            weight_decay_tau=weight_decay_tau,
+            weight_baseline=1.0,
+            max_delay=4,
+            use_rust_kernel=False,
+        )
+        init_w = np.full((in_dim, out_dim), init_w_val, dtype=np.float32)
+        init_p = np.full((in_dim, out_dim), 0.35 if metaplastic else 0.0, dtype=np.float32)
+        init_adapt = rng.uniform(0.2, 0.8, size=(in_dim, out_dim, 2)).astype(np.float32)
+
+        ref_neurons = []
+        for j in range(out_dim):
+            np_p = NeuronParameters(
+                delta_decay=cfg.delta_decay,
+                beta_avg=cfg.beta_avg,
+                eta_post=cfg.eta_post,
+                eta_retro=0.0,
+                plasticity_mode=cfg.plasticity_mode,
+                lr_error=cfg.lr_error,
+                rh_decay=cfg.rh_decay,
+                nm_plasticity_kappa=cfg.nm_plasticity_kappa,
+                nm_reward_index=cfg.nm_reward_index,
+                nm_stress_index=cfg.nm_stress_index,
+                weight_decay_tau=cfg.weight_decay_tau,
+                weight_baseline=cfg.weight_baseline,
+                c=cfg.c,
+                lambda_param=cfg.lambda_param,
+                p=cfg.p,
+                r_base=cfg.r_base,
+                b_base=cfg.b_base,
+                gamma=np.array(cfg.gamma, dtype=np.float64),
+                w_r=np.array(cfg.w_r, dtype=np.float64),
+                w_b=np.array(cfg.w_b, dtype=np.float64),
+                w_tref=np.array(cfg.w_tref, dtype=np.float64),
+                num_neuromodulators=2,
+                num_inputs=in_dim,
+                w_min=cfg.w_min,
+                w_max=cfg.w_max,
+                nm_internal=0.0,
+            )
+            nu = Neuron(neuron_id=200 + j, params=np_p, log_level="CRITICAL")
+            for i in range(in_dim):
+                nu.add_synapse(i, delays[i])
+                nu.postsynaptic_points[i].u_i.info = float(init_w[i, j])
+                nu.postsynaptic_points[i].u_i.plast = float(init_p[i, j])
+                nu.postsynaptic_points[i].u_i.adapt = init_adapt[i, j].astype(np.float64)
+            ref_neurons.append(nu)
+
+        layer = PAULASpikingLayer(in_dim=in_dim, out_dim=out_dim, cfg=cfg, device=torch.device("cpu"))
+        layer.u_i_info.copy_(torch.from_numpy(init_w))
+        layer.u_i_plast.copy_(torch.from_numpy(init_p))
+        layer.u_i_adapt.copy_(torch.from_numpy(init_adapt))
+        for i in range(in_dim):
+            layer.delays[i, :] = float(delays[i])
+        layer._reset_persistent_tick_state()
+
+        spikes = (rng.random((T, in_dim)) < 0.55).astype(np.float32)
+        mods = np.zeros((T, in_dim, 2), dtype=np.float32)
+        mods[:, :, 0] = rng.uniform(0.05, 0.9, size=(T, in_dim)).astype(np.float32) * float(mod_scale_stress)
+        mods[:, :, 1] = rng.uniform(0.05, 0.9, size=(T, in_dim)).astype(np.float32) * float(mod_scale_reward)
+
+        for t in range(T):
+            for j, nu in enumerate(ref_neurons):
+                ext: dict = {}
+                for i in range(in_dim):
+                    nu.input_buffer[i, 0] = spikes[t, i]
+                    nu.input_buffer[i, 1] = 0.0
+                    nu.input_buffer[i, 2:] = mods[t, i]
+                    ext[i] = {"mod": mods[t, i].astype(np.float64)}
+                nu.tick(ext, current_tick=t, dt=1.0)
+
+            S_t, O_t = layer.step_tick_vanilla(
+                torch.from_numpy(spikes[t]),
+                current_tick=t,
+                mod_in=torch.from_numpy(mods[t]),
+                dt=1.0,
+            )
+
+            for j, nu in enumerate(ref_neurons):
+                assert abs(float(S_t[j]) - float(nu.S)) < 1e-5, f"{mode} t={t} S mismatch"
+                assert abs(float(O_t[j]) - float(nu.O)) < 1e-6, f"{mode} t={t} O mismatch"
+                assert np.max(np.abs(layer.M_vector[j].numpy() - nu.M_vector)) < 1e-5, f"{mode} t={t} M mismatch"
+                for i in range(in_dim):
+                    assert abs(float(layer.u_i_info[i, j]) - float(nu.postsynaptic_points[i].u_i.info)) < 1e-5, (
+                        f"{mode} t={t} w[{i},{j}] mismatch"
+                    )
+        return float(ref_neurons[0].postsynaptic_points[0].u_i.info)
+
+    # 1. reward_hebb (LTP + LTD)
+    _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="reward_hebb", init_w_val=1.2, mod_scale_stress=0.2, mod_scale_reward=1.0)
+    _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="reward_hebb", init_w_val=1.2, mod_scale_stress=1.0, mod_scale_reward=0.0)
+
+    # 2. error_correcting with lr_error=0.05 (LTP + LTD)
+    _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="error_correcting", init_w_val=1.2, mod_scale_stress=0.2, mod_scale_reward=1.0)
+    _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="error_correcting", init_w_val=1.2, mod_scale_stress=1.0, mod_scale_reward=0.0)
+
+    # 3. legacy_multiplicative (LTP at w=1.0, and LTD at w=10.0 preserving full LTD < 9.5)
+    _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="legacy_multiplicative", init_w_val=1.0, mod_scale_stress=0.2, mod_scale_reward=1.0)
+    w_ltd_end = _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="legacy_multiplicative", init_w_val=10.0, mod_scale_stress=1.0, mod_scale_reward=0.0)
+    assert w_ltd_end < 9.5, f"Expected full LTD at w0=10.0 (<9.5), got {w_ltd_end:.4f}"
+
+    # 4. metaplastic_consolidation=True (forward V_local uses u_i_info + u_i_plast)
+    _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="reward_hebb", init_w_val=1.2, mod_scale_stress=0.2, mod_scale_reward=1.0, metaplastic=True)
+
+    # 5. passive per-tick weight_decay_tau
+    _run_parity(in_dim=3, out_dim=2, delays=[1, 2, 3], mode="reward_hebb", init_w_val=2.5, mod_scale_stress=0.2, mod_scale_reward=1.0, weight_decay_tau=50.0)
+
+    # 6. Square layer (in_dim == out_dim == 2) disambiguates per-input mod_in
+    _run_parity(in_dim=2, out_dim=2, delays=[1, 2], mode="reward_hebb", init_w_val=1.2, mod_scale_stress=0.3, mod_scale_reward=1.0)
+
 
 
 
