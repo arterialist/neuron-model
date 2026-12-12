@@ -81,11 +81,29 @@ def load_shd(
         y_test = d["y_test"]
         spk_test = d["spk_test"]
     else:
+        shd_dir = data_root / "shd"
+        shd_dir.mkdir(parents=True, exist_ok=True)
+        for sp_name in ("train", "test"):
+            h5_path = shd_dir / f"shd_{sp_name}.h5"
+            if not h5_path.exists():
+                import gzip
+                import shutil
+                import urllib.request
+
+                gz_path = shd_dir / f"shd_{sp_name}.h5.gz"
+                url = f"https://zenkelab.org/datasets/shd/shd_{sp_name}.h5.gz"
+                print(f"Downloading {url} -> {gz_path} ...", flush=True)
+                urllib.request.urlretrieve(url, gz_path)
+                print(f"Decompressing {gz_path} -> {h5_path} ...", flush=True)
+                with gzip.open(gz_path, "rb") as f_in, open(h5_path, "wb") as f_out:
+                    shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+                gz_path.unlink(missing_ok=True)
+
         X_train, y_train, spk_train = _bin_shd_split(
-            data_root / "shd" / "shd_train.h5", n_bins=n_bins, n_channels=n_channels, max_time=max_time
+            shd_dir / "shd_train.h5", n_bins=n_bins, n_channels=n_channels, max_time=max_time
         )
         X_test, y_test, spk_test = _bin_shd_split(
-            data_root / "shd" / "shd_test.h5", n_bins=n_bins, n_channels=n_channels, max_time=max_time
+            shd_dir / "shd_test.h5", n_bins=n_bins, n_channels=n_channels, max_time=max_time
         )
         if use_cache:
             np.savez_compressed(
@@ -295,6 +313,15 @@ def load_av_digits(
 
     shd = load_shd(data_root, n_bins=n_bins, n_channels=n_audio_channels, use_cache=use_cache)
     raw_mnist = data_root / "mnist" / "raw"
+    if not (raw_mnist / "train-images-idx3-ubyte").exists():
+        # Fallback to torchvision automatic download (writes under data_root/MNIST/raw)
+        alt_raw = data_root / "MNIST" / "raw"
+        if not (alt_raw / "train-images-idx3-ubyte").exists():
+            from torchvision import datasets
+
+            datasets.MNIST(root=str(data_root), train=True, download=True)
+            datasets.MNIST(root=str(data_root), train=False, download=True)
+        raw_mnist = alt_raw
     m_tr_img = _read_idx_images(raw_mnist / "train-images-idx3-ubyte")
     m_tr_lbl = _read_idx_labels(raw_mnist / "train-labels-idx1-ubyte")
     m_te_img = _read_idx_images(raw_mnist / "t10k-images-idx3-ubyte")

@@ -818,9 +818,27 @@ class ColumnarBlockDecorrelatedReadout:
             from scipy.linalg import solve as scipy_solve
 
             d_g = len(self.col_indices[g])
-            mat = self._grams[g].copy()
-            mat[np.arange(d_g), np.arange(d_g)] += self.alpha
-            self._W[g] = scipy_solve(mat, self._rhs[g], assume_a="pos", overwrite_a=True)
+            diag_idx = np.arange(d_g)
+            mat = np.array(self._grams[g], dtype=np.float64, copy=True)
+            mat[diag_idx, diag_idx] += self.alpha
+            try:
+                self._W[g] = scipy_solve(mat, self._rhs[g], assume_a="pos", check_finite=False, overwrite_a=True)
+            except np.linalg.LinAlgError:
+                del mat
+                solved = False
+                for jit in (max(1e-3, self.alpha), 5e-3, 2e-2, 1e-1):
+                    print(f"  [Warn] ColumnarBlockDecorrelatedReadout col {g}: Cholesky failed at alpha={self.alpha}; retrying with jitter={jit}", flush=True)
+                    mat_j = np.array(self._grams[g], dtype=np.float64, copy=True)
+                    mat_j[diag_idx, diag_idx] += float(jit)
+                    try:
+                        self._W[g] = scipy_solve(mat_j, self._rhs[g], assume_a="pos", check_finite=False, overwrite_a=True)
+                        solved = True
+                        break
+                    except np.linalg.LinAlgError:
+                        del mat_j
+                        continue
+                if not solved:
+                    raise
             self._dirty[g] = False
 
     def fit_stream(self, R: np.ndarray, y: np.ndarray, batch_size: int = 256) -> None:

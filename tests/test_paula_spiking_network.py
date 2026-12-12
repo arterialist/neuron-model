@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 
 
-def test_vanilla_paula_matches_reference_neuron():
+def test_vanilla_paula_matches_reference_neuron(monkeypatch):
     """Exact tick-by-tick fidelity (< 1e-6) against neuron.neuron.Neuron (Python reference)."""
     torch = pytest.importorskip("torch")
-    os.environ["PAULA_DISABLE_RUST"] = "1"
+    monkeypatch.setenv("PAULA_DISABLE_RUST", "1")
     from neuron.neuron import Neuron, NeuronParameters
     from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
@@ -2745,10 +2745,10 @@ def test_forensic_purity_static_audit():
         assert r_n in cog.connectome.slices
 
 
-def test_step_tick_vanilla_parity_all_plasticity_modes():
+def test_step_tick_vanilla_parity_all_plasticity_modes(monkeypatch):
     """Verify exact (< 1e-5) step_tick_vanilla vs neuron.Neuron.tick parity across all modes & fixes."""
     torch = pytest.importorskip("torch")
-    os.environ["PAULA_DISABLE_RUST"] = "1"
+    monkeypatch.setenv("PAULA_DISABLE_RUST", "1")
     from neuron.neuron import Neuron, NeuronParameters
     from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
@@ -2912,12 +2912,24 @@ def test_paula_connectome_parity_with_neuron_network_and_rust():
     fields = ("S", "O", "F_avg", "M0", "M1", "r", "b", "t_ref", "w0", "w1")
 
     def _build_ref_sim(use_rust: bool, eta_retro: float) -> tuple[NeuronNetwork, list[Neuron]]:
+        orig_disable = os.environ.get("PAULA_DISABLE_RUST")
         if use_rust:
             os.environ.pop("PAULA_DISABLE_RUST", None)
         else:
             os.environ["PAULA_DISABLE_RUST"] = "1"
         rb._RUST_CHECKED = False
         rb._RUST_MODULE = None
+        try:
+            return _build_ref_sim_inner(use_rust, eta_retro)
+        finally:
+            if orig_disable is None:
+                os.environ.pop("PAULA_DISABLE_RUST", None)
+            else:
+                os.environ["PAULA_DISABLE_RUST"] = orig_disable
+            rb._RUST_CHECKED = False
+            rb._RUST_MODULE = None
+
+    def _build_ref_sim_inner(use_rust: bool, eta_retro: float) -> tuple[NeuronNetwork, list[Neuron]]:
 
         neurons: list[Neuron] = []
         for nid in range(3):

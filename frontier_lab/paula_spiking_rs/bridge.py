@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -32,7 +33,15 @@ class _PaulaForwardCfg(ctypes.Structure):
     ]
 
 
-_LIB_PATH = Path(__file__).resolve().parent / "libpaula_spiking.dylib"
+def _default_lib_name() -> str:
+    if sys.platform == "darwin":
+        return "libpaula_spiking.dylib"
+    if sys.platform.startswith("win"):
+        return "paula_spiking.dll"
+    return "libpaula_spiking.so"
+
+
+_LIB_PATH = Path(__file__).resolve().parent / _default_lib_name()
 _LIB: Optional[ctypes.CDLL] = None
 
 if _LIB_PATH.exists():

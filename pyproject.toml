@@ -38,6 +38,7 @@ viz = [
 ]
 dev = [
     "debugpy>=1.8.0",
+    "pytest>=8.0.0",
 ]
 
 [build-system]
