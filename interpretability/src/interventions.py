@@ -57,8 +57,9 @@ class FastPAULACausalEvaluator:
         self,
         ablate_mask: Optional[torch.Tensor] = None,
         I_arr_override: Optional[torch.Tensor] = None,
-    ) -> np.ndarray:
-        """Run exact PAULA somatic + recurrent + 4-window readout rollout with optional silencing."""
+        return_spikes: bool = False,
+    ) -> Any:
+        """Run exact PAULA somatic + recurrent + 4-window readout rollout with optional silencing/steering."""
         cfg = self.cfg
         hl = self.hl
         B, T, N = self.B, self.T, self.N
@@ -137,11 +138,14 @@ class FastPAULACausalEvaluator:
         if self.net.cfg.ro_scale_norm:
             ro_feat = ro_feat * float(np.sqrt(1536.0 / float(max(1, ro_feat.shape[1]))))
         V_ro = ro_feat @ self.w_ro
+        if return_spikes:
+            mean_sp = float(O_seq.sum(dim=1).mean().item())
+            return V_ro.numpy(), mean_sp
         return V_ro.numpy()
 
 
 class FastBPCausalEvaluator:
-    """Caches fc_in(X_eval) for fast exact somatic-silencing rollouts in BackpropRecurrentSNN."""
+    """Caches fc_in(X_eval) for fast exact somatic-silencing & steering rollouts in BackpropRecurrentSNN."""
 
     def __init__(self, model: BackpropRecurrentSNN, X_eval: np.ndarray, y_eval: np.ndarray) -> None:
         self.model = model
@@ -153,18 +157,25 @@ class FastBPCausalEvaluator:
         self.B, self.T, _ = X_t.shape
         with torch.no_grad():
             self.in_cur = model.fc_in(X_t)
+            self.I_arr = self.in_cur  # Unified alias for steering perturbations
             self.beta = torch.sigmoid(model.beta_logit).unsqueeze(0)
             self.w_rec = (model.W_rec * model.rec_diag_mask).detach()
 
     @torch.no_grad()
-    def predict_scores_masked(self, ablate_mask: Optional[torch.Tensor] = None) -> np.ndarray:
+    def predict_scores_masked(
+        self,
+        ablate_mask: Optional[torch.Tensor] = None,
+        I_arr_override: Optional[torch.Tensor] = None,
+        return_spikes: bool = False,
+    ) -> Any:
         B, T, N = self.B, self.T, self.N
+        I_base = self.in_cur if I_arr_override is None else I_arr_override
         mem = torch.zeros((B, N), dtype=torch.float32)
         spk = torch.zeros((B, N), dtype=torch.float32)
         keep_mask = (~ablate_mask.to(dtype=torch.bool)).to(torch.float32).unsqueeze(0) if ablate_mask is not None else None
         spk_list = []
         for t in range(T):
-            cur_t = self.in_cur[:, t, :] + spk @ self.w_rec
+            cur_t = I_base[:, t, :] + spk @ self.w_rec
             mem = self.beta * mem + (1.0 - self.beta) * cur_t
             if keep_mask is not None:
                 mem = mem * keep_mask
@@ -176,7 +187,11 @@ class FastBPCausalEvaluator:
         O_seq = torch.stack(spk_list, dim=1)
         chunks = torch.chunk(O_seq, self.model.n_ro_windows, dim=1)
         feat = torch.cat([c.mean(dim=1) for c in chunks], dim=1)
-        return self.model.ro(feat).numpy()
+        logits = self.model.ro(feat).numpy()
+        if return_spikes:
+            mean_sp = float(O_seq.sum(dim=1).mean().item())
+            return logits, mean_sp
+        return logits
 
 
 def _per_class_acc(preds: np.ndarray, y: np.ndarray, num_classes: int = 20) -> np.ndarray:
@@ -207,14 +222,10 @@ def run_causal_ablation_scaling(
     fractions: Sequence[float] = (0.02, 0.05, 0.10, 0.15, 0.20, 0.30),
     n_random_draws: int = 5,
     seed: int = 11,
+    evaluator: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Evaluate causal necessity & collateral damage across ablation fractions on held-out test set."""
-    if isinstance(model, PAULASpikingNetwork):
-        evaluator: Any = FastPAULACausalEvaluator(model, X_te, y_te)
-    elif isinstance(model, BackpropRecurrentSNN):
-        evaluator = FastBPCausalEvaluator(model, X_te, y_te)
-    else:
-        raise TypeError(f"Unsupported model: {type(model)}")
+    evaluator = evaluator if evaluator is not None else make_causal_evaluator(model, X_te, y_te)
 
     N = evaluator.N
     C = evaluator.num_classes
@@ -401,4 +412,259 @@ def eval_paula_delay_specificity(
         "engram_delay_flatten_col_drop": float(np.mean(col_drops)),
         "random_delay_flatten_target_drop": float(np.mean(rand_tgt)),
         "random_delay_flatten_col_drop": float(np.mean(rand_col)),
+    }
+
+
+def make_causal_evaluator(model: Any, X_te: np.ndarray, y_te: np.ndarray) -> Any:
+    if isinstance(model, PAULASpikingNetwork):
+        return FastPAULACausalEvaluator(model, X_te, y_te)
+    if isinstance(model, BackpropRecurrentSNN):
+        return FastBPCausalEvaluator(model, X_te, y_te)
+    raise TypeError(f"Unsupported model: {type(model)}")
+
+
+def _one_vs_rest_metrics(preds: np.ndarray, y: np.ndarray, c: int, base_cls_acc: np.ndarray) -> Dict[str, float]:
+    """Compute target recall, FPR, balanced accuracy (anti-collapse!), F1, and other-class accuracy."""
+    pos = y == c
+    neg = ~pos
+    pred_pos = preds == c
+    tp = float(np.sum(pos & pred_pos))
+    fp = float(np.sum(neg & pred_pos))
+    fn = float(np.sum(pos & (~pred_pos)))
+    recall = 100.0 * tp / max(1.0, float(np.sum(pos)))
+    fpr = 100.0 * fp / max(1.0, float(np.sum(neg)))
+    bal_acc = 0.5 * (recall + (100.0 - fpr))
+    f1 = 100.0 * (2.0 * tp) / max(1.0, 2.0 * tp + fp + fn)
+    cls_now = _per_class_acc(preds, y, num_classes=len(base_cls_acc))
+    other_acc = float(np.mean(np.delete(cls_now, c)))
+    return {
+        "target_recall": float(recall),
+        "target_fpr": float(fpr),
+        "target_balanced_acc": float(bal_acc),
+        "target_f1": float(f1),
+        "keep_other_acc": other_acc,
+    }
+
+
+def run_causal_sufficiency_scaling(
+    model: Any,
+    X_te: np.ndarray,
+    y_te: np.ndarray,
+    s_act: np.ndarray,
+    s_static: np.ndarray,
+    *,
+    keep_fractions: Sequence[float] = (0.05, 0.10, 0.20, 0.30, 0.50),
+    n_random_draws: int = 5,
+    seed: int = 11,
+    evaluator: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Evaluate causal sufficiency: keep ONLY top-k engram neurons (silence N-k) vs keep k random neurons.
+
+    Uses One-vs-Rest Balanced Accuracy = 0.5*(Recall + (1-FPR)) and F1 so trivial all-c collapse scores 50% (chance).
+    """
+    ev = evaluator if evaluator is not None else make_causal_evaluator(model, X_te, y_te)
+    N = ev.N
+    C = ev.num_classes
+    base_preds = ev.predict_scores_masked(None).argmax(axis=1)
+    base_cls_acc = _per_class_acc(base_preds, y_te, num_classes=C)
+    base_ovr = [_one_vs_rest_metrics(base_preds, y_te, c, base_cls_acc) for c in range(C)]
+    base_bal_mean = float(np.mean([r["target_balanced_acc"] for r in base_ovr]))
+    base_f1_mean = float(np.mean([r["target_f1"] for r in base_ovr]))
+
+    rng = np.random.default_rng(seed + 700)
+    curve: Dict[str, Any] = {}
+
+    for frac in keep_fractions:
+        k = max(1, int(round(float(frac) * N)))
+        actual_frac = float(k) / float(N)
+
+        # Random-k keep baseline
+        rand_rec, rand_fpr, rand_bal, rand_f1, rand_oth = [], [], [], [], []
+        for _ in range(n_random_draws):
+            keep_idx = rng.choice(N, size=k, replace=False)
+            ablate_mask = torch.ones(N, dtype=torch.bool)
+            ablate_mask[keep_idx] = False
+            preds_r = ev.predict_scores_masked(ablate_mask).argmax(axis=1)
+            for c in range(C):
+                m_c = _one_vs_rest_metrics(preds_r, y_te, c, base_cls_acc)
+                rand_rec.append(m_c["target_recall"])
+                rand_fpr.append(m_c["target_fpr"])
+                rand_bal.append(m_c["target_balanced_acc"])
+                rand_f1.append(m_c["target_f1"])
+                rand_oth.append(m_c["keep_other_acc"])
+
+        modes = {"activity": s_act, "static": s_static}
+        mode_res: Dict[str, Any] = {}
+        for mode_name, score_mat in modes.items():
+            recs, fprs, bals, f1s, oths = [], [], [], [], []
+            for c in range(C):
+                keep_idx = np.argsort(score_mat[:, c])[-k:]
+                ablate_mask = torch.ones(N, dtype=torch.bool)
+                ablate_mask[keep_idx] = False
+                preds = ev.predict_scores_masked(ablate_mask).argmax(axis=1)
+                m_c = _one_vs_rest_metrics(preds, y_te, c, base_cls_acc)
+                recs.append(m_c["target_recall"])
+                fprs.append(m_c["target_fpr"])
+                bals.append(m_c["target_balanced_acc"])
+                f1s.append(m_c["target_f1"])
+                oths.append(m_c["keep_other_acc"])
+
+            r_bal = float(np.mean(rand_bal))
+            r_rec = float(np.mean(rand_rec))
+            r_f1 = float(np.mean(rand_f1))
+            m_bal = float(np.mean(bals))
+            m_rec = float(np.mean(recs))
+            m_f1 = float(np.mean(f1s))
+            mode_res[mode_name] = {
+                "target_recall": m_rec,
+                "target_fpr": float(np.mean(fprs)),
+                "target_balanced_acc": m_bal,
+                "target_f1": m_f1,
+                "keep_other_acc": float(np.mean(oths)),
+                "balanced_acc_excess_vs_rand": float(m_bal - r_bal),
+                "recall_excess_vs_rand": float(m_rec - r_rec),
+                "f1_excess_vs_rand": float(m_f1 - r_f1),
+                "balanced_acc_retention_pct": float(100.0 * (m_bal - 50.0) / max(1e-3, base_bal_mean - 50.0)),
+            }
+
+        curve[f"{frac:.2f}"] = {
+            "k": k,
+            "actual_frac": actual_frac,
+            "random_control": {
+                "target_recall": float(np.mean(rand_rec)),
+                "target_fpr": float(np.mean(rand_fpr)),
+                "target_balanced_acc": float(np.mean(rand_bal)),
+                "target_f1": float(np.mean(rand_f1)),
+                "keep_other_acc": float(np.mean(rand_oth)),
+            },
+            "activity": mode_res["activity"],
+            "static": mode_res["static"],
+        }
+
+    return {
+        "base_balanced_acc": base_bal_mean,
+        "base_f1": base_f1_mean,
+        "curve": curve,
+    }
+
+
+def run_realtime_causal_steering(
+    model: Any,
+    X_te: np.ndarray,
+    y_te: np.ndarray,
+    s_act: np.ndarray,
+    s_static: np.ndarray,
+    *,
+    engram_frac: float = 0.10,
+    gains: Sequence[float] = (0.5, 1.0, 2.0, 4.0),
+    n_random_draws: int = 5,
+    seed: int = 11,
+    evaluator: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Steer unseen test utterances toward target class c via real-time depolarizing current injection.
+
+    Compares Activity-discovered and Static-connectome engram steering against norm-matched
+    and size-matched random-neuron current injections across normalized current gains.
+    """
+    ev = evaluator if evaluator is not None else make_causal_evaluator(model, X_te, y_te)
+    N = ev.N
+    C = ev.num_classes
+    m = max(1, int(round(float(engram_frac) * N)))
+
+    base_scores, base_sp = ev.predict_scores_masked(None, return_spikes=True)
+    base_preds = base_scores.argmax(axis=1)
+    I_base = ev.I_arr  # [B, T, N]
+    I_std = max(1e-4, float(I_base.std().item()))
+
+    rng = np.random.default_rng(seed + 1100)
+    rand_idx_draws = [rng.choice(N, size=m, replace=False) for _ in range(n_random_draws)]
+
+    curve: Dict[str, Any] = {}
+    for gain in gains:
+        delta = float(gain) * I_std
+        # 1. Norm-matched random steering
+        rnd_flip_tgt, rnd_flip_any, rnd_prec, rnd_true_pres, rnd_extra_sp = [], [], [], [], []
+        for r_idx in rand_idx_draws:
+            I_pert = I_base.clone()
+            I_pert[:, :, r_idx] += delta
+            sc_r, sp_r = ev.predict_scores_masked(None, I_arr_override=I_pert, return_spikes=True)
+            preds_r = sc_r.argmax(axis=1)
+            rnd_extra_sp.append(sp_r - base_sp)
+            for c in range(C):
+                elig = (y_te != c) & (base_preds != c)
+                tgt_flip = 100.0 * float((preds_r[elig] == c).mean()) if np.any(elig) else 0.0
+                any_flip = 100.0 * float((preds_r[elig] != base_preds[elig]).mean()) if np.any(elig) else 0.0
+                prec = 100.0 * tgt_flip / max(1e-3, any_flip) if any_flip > 1e-3 else 0.0
+                true_c = y_te == c
+                pres = 100.0 * float((preds_r[true_c] == c).mean()) if np.any(true_c) else 0.0
+                rnd_flip_tgt.append(tgt_flip)
+                rnd_flip_any.append(any_flip)
+                rnd_prec.append(prec)
+                rnd_true_pres.append(pres)
+
+        r_tgt_m = float(np.mean(rnd_flip_tgt))
+        r_any_m = float(np.mean(rnd_flip_any))
+        r_prec_m = float(np.mean(rnd_prec))
+        r_sp_m = float(np.mean(rnd_extra_sp))
+
+        # 2. Targeted engram steering (activity & static)
+        modes = {"activity": s_act, "static": s_static}
+        mode_res: Dict[str, Any] = {}
+        for mode_name, score_mat in modes.items():
+            flips_tgt, flips_any, precs, true_pres, extra_sps = [], [], [], [], []
+            for c in range(C):
+                top_idx = np.argsort(score_mat[:, c])[-m:]
+                I_pert = I_base.clone()
+                I_pert[:, :, top_idx] += delta
+                sc_s, sp_s = ev.predict_scores_masked(None, I_arr_override=I_pert, return_spikes=True)
+                preds_s = sc_s.argmax(axis=1)
+                elig = (y_te != c) & (base_preds != c)
+                tgt_flip = 100.0 * float((preds_s[elig] == c).mean()) if np.any(elig) else 0.0
+                any_flip = 100.0 * float((preds_s[elig] != base_preds[elig]).mean()) if np.any(elig) else 0.0
+                prec = 100.0 * tgt_flip / max(1e-3, any_flip) if any_flip > 1e-3 else 0.0
+                true_c = y_te == c
+                pres = 100.0 * float((preds_s[true_c] == c).mean()) if np.any(true_c) else 0.0
+                flips_tgt.append(tgt_flip)
+                flips_any.append(any_flip)
+                precs.append(prec)
+                true_pres.append(pres)
+                extra_sps.append(sp_s - base_sp)
+
+            m_tgt = float(np.mean(flips_tgt))
+            m_any = float(np.mean(flips_any))
+            m_prec = float(np.mean(precs))
+            m_sp = float(np.mean(extra_sps))
+            mode_res[mode_name] = {
+                "target_flip_rate": m_tgt,
+                "target_flip_std": float(np.std(flips_tgt)),
+                "any_flip_rate": m_any,
+                "steering_precision": m_prec,
+                "true_class_acc": float(np.mean(true_pres)),
+                "extra_spikes": m_sp,
+                "steering_selectivity_ratio": float(m_tgt / max(0.5, r_tgt_m)),
+                "steering_excess_vs_rand": float(m_tgt - r_tgt_m),
+                "flip_per_extra_spike": float(m_tgt / max(0.05, m_sp)),
+            }
+
+        curve[f"{gain:.2f}"] = {
+            "gain_std": float(gain),
+            "delta_current": delta,
+            "m": m,
+            "random_control": {
+                "target_flip_rate": r_tgt_m,
+                "any_flip_rate": r_any_m,
+                "steering_precision": r_prec_m,
+                "true_class_acc": float(np.mean(rnd_true_pres)),
+                "extra_spikes": r_sp_m,
+            },
+            "activity": mode_res["activity"],
+            "static": mode_res["static"],
+        }
+
+    return {
+        "engram_frac": float(engram_frac),
+        "m": m,
+        "base_I_std": I_std,
+        "base_mean_spikes": float(base_sp),
+        "curve": curve,
     }

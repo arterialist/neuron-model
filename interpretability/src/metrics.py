@@ -356,11 +356,24 @@ def compute_connectome_metrics(
     use_signed = float(np.mean(rhos_sig)) > float(np.mean(rhos_pos))
     s_static_best = s_static_signed if use_signed else s_static_pos
 
+    # Zero-activation neuron preferred-class decoding accuracy (chance = 5% for 20 classes, top3 = 15%)
+    emp_pref = np.argmax(mu_tr, axis=1)
+    stat_pref = np.argmax(s_static_best, axis=1)
+    stat_top3 = np.argsort(s_static_best, axis=1)[:, -3:]
+    active_tr = mu_tr.sum(axis=1) > 0.05
+    act_mask = active_tr if np.any(active_tr) else np.ones(N, dtype=bool)
+    stat_top1_acc = float((stat_pref[act_mask] == emp_pref[act_mask]).mean() * 100.0)
+    stat_top3_acc = float(
+        np.mean([emp_pref[j] in stat_top3[j] for j in np.where(act_mask)[0]]) * 100.0
+    )
+
     metrics = {
         "static_ro_spearman_pos": float(np.mean(rhos_pos)),
         "static_ro_spearman_signed": float(np.mean(rhos_sig)),
         "static_ro_top10_jaccard_pos": float(np.mean(jacc_pos)),
         "static_ro_top10_jaccard_signed": float(np.mean(jacc_sig)),
+        "static_neuron_pref_top1_acc": stat_top1_acc,
+        "static_neuron_pref_top3_acc": stat_top3_acc,
         "static_sensory_mantel_r": mantel_r,
         "static_sensory_cluster_ari": static_ari,
         "static_sensory_cluster_nmi": static_nmi,
