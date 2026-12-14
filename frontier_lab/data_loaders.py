@@ -453,3 +453,248 @@ def load_ssc(
         np.savez_compressed(cache_file, **splits)
         print(f"Saved compact SSC cache to {cache_file}", flush=True)
     return splits
+
+
+def _parse_aedat31_bytes(raw_bytes: bytes) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Parse raw IBM DVS128 AEDAT 3.1 binary bytes into (t_us, x, y, p) arrays."""
+    pos = 0
+    n_bytes = len(raw_bytes)
+    while pos < n_bytes and raw_bytes[pos : pos + 1] == b"#":
+        nl = raw_bytes.find(b"\n", pos)
+        if nl < 0:
+            pos = n_bytes
+            break
+        pos = nl + 1
+
+    ts_list, xs_list, ys_list, ps_list = [], [], [], []
+    while pos + 28 <= n_bytes:
+        eventtype, _eventsrc, eventsize, _evoff, ev_tsoverflow, _evcap, ev_num, _evval = struct.unpack_from(
+            "<HHIIIIII", raw_bytes, pos
+        )
+        pos += 28
+        payload_len = int(ev_num) * int(eventsize)
+        if payload_len < 0 or pos + payload_len > n_bytes:
+            break
+        if eventtype == 1 and ev_num > 0 and eventsize >= 8 and eventsize % 4 == 0:
+            words_per_ev = eventsize // 4
+            ev_words = np.frombuffer(raw_bytes, dtype="<u4", count=int(ev_num) * words_per_ev, offset=pos).reshape(
+                int(ev_num), words_per_ev
+            )
+            w0 = ev_words[:, 0]
+            w1 = ev_words[:, 1].astype(np.uint64)
+            x = ((w0 >> 17) & 0x1FFF).astype(np.int64)
+            y = ((w0 >> 2) & 0x1FFF).astype(np.int64)
+            p = ((w0 >> 1) & 0x1).astype(np.int64)
+            t = (np.uint64(ev_tsoverflow) << np.uint64(32)) | w1
+            ts_list.append(t)
+            xs_list.append(x)
+            ys_list.append(y)
+            ps_list.append(p)
+        pos += payload_len
+
+    if not ts_list:
+        empty = np.zeros((0,), dtype=np.int64)
+        return empty.astype(np.uint64), empty, empty, empty
+    return (
+        np.concatenate(ts_list),
+        np.concatenate(xs_list),
+        np.concatenate(ys_list),
+        np.concatenate(ps_list),
+    )
+
+
+def load_dvs_gesture(
+    data_dir: Optional[Path] = None,
+    n_bins: int = 50,
+    pool: int = 8,
+    max_time_s: float = 2.0,
+    val_users: Sequence[int] = (20, 21, 22, 23),
+    use_cache: bool = True,
+) -> Dict[str, np.ndarray]:
+    """Load IBM DVS128 Gesture (11 classes, 29 subjects) with disk-conscious streaming download.
+
+    Follows the official CVPR 2017 subject-disjoint protocol: users 1..23 in train (~1,176 trials)
+    and users 24..29 in test (~288 trials), plus a subject-disjoint train_sub/val split over `val_users`.
+    """
+    import io
+    import re
+    import shutil
+    import subprocess
+    import tarfile
+
+    data_root = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
+    cache_dir = DEFAULT_CACHE_DIR
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_dir / f"dvs_gesture_T{n_bins}_P{pool}_M{max_time_s:.2f}.npz"
+
+    if use_cache and cache_file.exists():
+        d = np.load(cache_file)
+        X_train = d["X_train"]
+        y_train = d["y_train"]
+        user_train = d["user_train"]
+        X_test = d["X_test"]
+        y_test = d["y_test"]
+        user_test = d["user_test"]
+    else:
+        grid = 128 // pool
+        n_pix = grid * grid
+        n_channels = 2 * n_pix
+        max_time_us = int(round(float(max_time_s) * 1_000_000.0))
+
+        local_archive = data_root / "dvs_gesture" / "DvsGesture.tar.gz"
+        tmp_dir = cache_dir / "_tmp_dvs_gesture"
+        archive_to_read = local_archive
+        cleanup_tmp = False
+
+        if not archive_to_read.exists():
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            archive_to_read = tmp_dir / "DvsGesture.tar.gz"
+            cleanup_tmp = True
+            url = "https://www.dropbox.com/s/cct5kyilhtsliup/DvsGesture.tar.gz?dl=1"
+            print(f"Downloading DVS128 Gesture (~2.94 GB) from {url} -> {archive_to_read} ...", flush=True)
+            try:
+                proc = subprocess.run(
+                    ["curl", "-fL", "--retry", "3", "--connect-timeout", "20", "-o", str(archive_to_read), url],
+                    check=False,
+                )
+                if proc.returncode != 0 or not archive_to_read.exists() or archive_to_read.stat().st_size < 100_000_000:
+                    raise RuntimeError(f"curl exited with {proc.returncode}")
+            except Exception as exc:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise RuntimeError(
+                    "Failed to download DvsGesture.tar.gz from Dropbox open mirror. "
+                    "Alternative canonical mirror is Zenodo record 8060604 (ibmGestureTrain.tar.gz / ibmGestureTest.tar.gz), "
+                    "or place DvsGesture.tar.gz at data/dvs_gesture/DvsGesture.tar.gz."
+                ) from exc
+
+        tr_recs, te_recs = [], []
+        try:
+            labels_by_stem: Dict[str, np.ndarray] = {}
+            print(f"Scanning label tables sequentially in {archive_to_read} ...", flush=True)
+            with tarfile.open(archive_to_read, "r|gz") as tf_lbl:
+                for m in tf_lbl:
+                    if not m.isfile():
+                        continue
+                    base = Path(m.name).name
+                    if base.endswith("_labels.csv"):
+                        f_obj = tf_lbl.extractfile(m)
+                        if f_obj is None:
+                            continue
+                        lbl_raw = f_obj.read()
+                        lbl_rows = np.loadtxt(io.BytesIO(lbl_raw), skiprows=1, delimiter=",", dtype=np.int64)
+                        if lbl_rows.size == 0:
+                            continue
+                        if lbl_rows.ndim == 1:
+                            lbl_rows = lbl_rows.reshape(1, -1)
+                        labels_by_stem[base[: -len("_labels.csv")]] = lbl_rows
+
+            if not labels_by_stem:
+                raise RuntimeError(f"No *_labels.csv entries found in {archive_to_read}")
+
+            print(
+                f"Streaming and binning DVS128 Gesture recordings (T={n_bins}, P={pool}, {len(labels_by_stem)} label tables) ...",
+                flush=True,
+            )
+            with tarfile.open(archive_to_read, "r|gz") as tf_ev:
+                for m in tf_ev:
+                    if not m.isfile():
+                        continue
+                    base = Path(m.name).name
+                    if not base.endswith(".aedat"):
+                        continue
+                    stem = base[: -len(".aedat")]
+                    lbl_rows = labels_by_stem.get(stem)
+                    if lbl_rows is None:
+                        continue
+                    m_u = re.match(r"user(\d+)", stem)
+                    if not m_u:
+                        continue
+                    uid = int(m_u.group(1))
+                    if uid < 1 or uid > 29:
+                        continue
+                    is_train = uid <= 23
+
+                    f_obj = tf_ev.extractfile(m)
+                    if f_obj is None:
+                        continue
+                    aed_raw = f_obj.read()
+                    ts, xs, ys, ps = _parse_aedat31_bytes(aed_raw)
+                    del aed_raw
+                    mono_ts = bool(ts.size <= 1 or np.all(ts[:-1] <= ts[1:]))
+
+                    for cls_id, t_start, t_end in lbl_rows:
+                        c0 = int(cls_id) - 1
+                        if c0 < 0 or c0 >= 11:
+                            continue
+                        t0 = int(t_start)
+                        t1 = min(int(t_end), t0 + max_time_us)
+                        frame = np.zeros((n_bins, n_channels), dtype=np.int32)
+                        if mono_ts:
+                            i0 = int(np.searchsorted(ts, t0, side="left"))
+                            i1 = int(np.searchsorted(ts, t1, side="right"))
+                            if i1 > i0:
+                                t_seg = ts[i0:i1].astype(np.int64) - t0
+                                x_seg = xs[i0:i1] // pool
+                                y_seg = ys[i0:i1] // pool
+                                p_seg = ps[i0:i1]
+                            else:
+                                t_seg = np.zeros((0,), dtype=np.int64)
+                        else:
+                            seg_m = (ts >= np.uint64(max(0, t0))) & (ts <= np.uint64(max(0, t1)))
+                            t_seg = ts[seg_m].astype(np.int64) - t0
+                            x_seg = xs[seg_m] // pool
+                            y_seg = ys[seg_m] // pool
+                            p_seg = ps[seg_m]
+                        if t_seg.size > 0:
+                            valid = (t_seg >= 0) & (t_seg < max_time_us) & (x_seg >= 0) & (x_seg < grid) & (y_seg >= 0) & (y_seg < grid)
+                            if np.any(valid):
+                                tb = np.clip((t_seg[valid] * n_bins) // max(1, max_time_us), 0, n_bins - 1)
+                                ch = p_seg[valid] * n_pix + (y_seg[valid] * grid + x_seg[valid])
+                                np.add.at(frame, (tb, ch), 1)
+                        frame_u8 = np.clip(frame, 0, 255).astype(np.uint8)
+                        rec_t = (stem, t0, frame_u8, c0, uid)
+                        if is_train:
+                            tr_recs.append(rec_t)
+                        else:
+                            te_recs.append(rec_t)
+        finally:
+            if cleanup_tmp:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        tr_recs.sort(key=lambda r: (r[0], r[1]))
+        te_recs.sort(key=lambda r: (r[0], r[1]))
+        X_train = np.stack([r[2] for r in tr_recs], axis=0)
+        y_train = np.asarray([r[3] for r in tr_recs], dtype=np.int64)
+        user_train = np.asarray([r[4] for r in tr_recs], dtype=np.int64)
+        X_test = np.stack([r[2] for r in te_recs], axis=0)
+        y_test = np.asarray([r[3] for r in te_recs], dtype=np.int64)
+        user_test = np.asarray([r[4] for r in te_recs], dtype=np.int64)
+
+        if use_cache:
+            np.savez_compressed(
+                cache_file,
+                X_train=X_train,
+                y_train=y_train,
+                user_train=user_train,
+                X_test=X_test,
+                y_test=y_test,
+                user_test=user_test,
+            )
+            print(f"Saved compact DVS128 Gesture cache to {cache_file}", flush=True)
+
+    val_mask = np.isin(user_train, list(val_users))
+    tr_sub_mask = ~val_mask
+    return {
+        "X_train": X_train,
+        "y_train": y_train,
+        "user_train": user_train,
+        "X_train_sub": X_train[tr_sub_mask],
+        "y_train_sub": y_train[tr_sub_mask],
+        "user_train_sub": user_train[tr_sub_mask],
+        "X_val": X_train[val_mask],
+        "y_val": y_train[val_mask],
+        "user_val": user_train[val_mask],
+        "X_test": X_test,
+        "y_test": y_test,
+        "user_test": user_test,
+    }

@@ -1291,9 +1291,13 @@ class PAULASpikingLayer:
         wd_neuron_mult: Optional[torch.Tensor] = None,
     ) -> None:
         cfg = self.cfg
-        if self.H_sub is not None and self._hlop_active and self._hlop_used > 0 and float(cfg.hlop_proj_strength) > 0.0:
-            h_act = self.H_sub[: self._hlop_used]
-            grad_w = grad_w - float(cfg.hlop_proj_strength) * (h_act.T @ (h_act @ grad_w))
+        if self.H_sub is not None and float(cfg.hlop_proj_strength) > 0.0:
+            if self.H_tag is not None and bool((self.H_tag > 1e-4).any().item()):
+                h_w = self.H_sub * self.H_tag.unsqueeze(1)
+                grad_w = grad_w - float(cfg.hlop_proj_strength) * (self.H_sub.T @ (h_w @ grad_w))
+            elif self._hlop_active and self._hlop_used > 0:
+                h_act = self.H_sub[: self._hlop_used]
+                grad_w = grad_w - float(cfg.hlop_proj_strength) * (h_act.T @ (h_act @ grad_w))
         rms_eps = float(cfg.rms_eps)
         if cfg.local_rms_norm:
             beta = float(cfg.rms_beta)

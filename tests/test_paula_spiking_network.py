@@ -3148,6 +3148,57 @@ def test_unified_connectome_cortico_hippocampal_and_isolation():
         )
 
 
+def test_stc_hlop_continuous_htag_projection():
+    """Verify continuous Frey-Morris H_tag protects non-contiguous tagged HLOP rows without zeroing untagged rows."""
+    torch = pytest.importorskip("torch")
+    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+
+    cfg = PAULASpikingConfig(
+        hlop_subspace_dim=4,
+        hlop_online_streaming=True,
+        hlop_proj_strength=1.0,
+        local_rms_norm=False,
+        metaplastic_consolidation=False,
+        plastic_delays=False,
+        use_rust_kernel=False,
+    )
+    lyr = PAULASpikingLayer(in_dim=4, out_dim=2, cfg=cfg, learn_weights=True, seed=7)
+    assert lyr.H_sub is not None and lyr.H_tag is not None
+    lyr.H_sub.copy_(torch.eye(4, dtype=torch.float32))
+    # Non-contiguous capture: row 3 captured (1.0), rows 0..2 plastic (0.0)
+    lyr.H_tag.copy_(torch.tensor([0.0, 0.0, 0.0, 1.0], dtype=torch.float32))
+    lyr._hlop_used = 1
+    lyr._hlop_active = True
+    lyr.u_i_info.zero_()
+
+    grad = torch.ones((4, 2), dtype=torch.float32)
+    lyr._apply_grad_update(grad, lr_w=1.0, wd=0.0)
+    # Row 3 gradient must be projected out (~0), rows 0..2 must remain intact (~1.0)
+    assert torch.allclose(lyr.u_i_info[3], torch.zeros(2), atol=1e-5)
+    assert torch.allclose(lyr.u_i_info[:3], torch.ones((3, 2)), atol=1e-5)
+
+
+def test_dvs_gesture_aedat31_parser_synthetic():
+    """Verify _parse_aedat31_bytes decodes AEDAT 3.1 headers, overflow timestamps, and polarity coordinates."""
+    import struct
+    from frontier_lab.data_loaders import _parse_aedat31_bytes
+
+    header = b"#!AER-DAT3.1\r\n#Format: RAW\r\n#!-END-HEADER\r\n"
+    # Encode 2 polarity events: (x=17, y=42, p=1, t=123456) and (x=120, y=5, p=0, t=234567) with overflow=1
+    w0_a = (17 << 17) | (42 << 2) | (1 << 1) | 1
+    w0_b = (120 << 17) | (5 << 2) | (0 << 1) | 1
+    pkt_hdr = struct.pack("<HHIIIIII", 1, 1, 8, 0, 1, 2, 2, 2)
+    payload = struct.pack("<IIII", w0_a, 123456, w0_b, 234567)
+    t, x, y, p = _parse_aedat31_bytes(header + pkt_hdr + payload)
+
+    assert len(t) == 2
+    assert list(x) == [17, 120]
+    assert list(y) == [42, 5]
+    assert list(p) == [1, 0]
+    assert int(t[0]) == ((1 << 32) | 123456)
+    assert int(t[1]) == ((1 << 32) | 234567)
+
+
 
 
 
