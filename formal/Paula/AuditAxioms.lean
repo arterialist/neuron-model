@@ -91,3 +91,13 @@ import Paula
 #print axioms Paula.Association.membership
 #print axioms Paula.Association.fixed
 #print axioms Paula.Association.collision
+#print axioms Paula.Pooling.squared
+#print axioms Paula.Pooling.signed_current
+#print axioms Paula.Pooling.square_contrast
+#print axioms Paula.Pooling.additive
+#print axioms Paula.Pooling.increment
+#print axioms Paula.Pooling.range
+#print axioms Paula.Pooling.optimal
+#print axioms Paula.Pooling.different
+#print axioms Paula.Pooling.slow_compensation
+#print axioms Paula.Pooling.regret
