@@ -71,3 +71,12 @@ import Paula
 #print axioms Paula.Direct.immediate
 #print axioms Paula.Direct.positive
 #print axioms Paula.Direct.rate_prefix
+#print axioms Paula.Crosstalk.selection
+#print axioms Paula.Crosstalk.bound
+#print axioms Paula.Crosstalk.update
+#print axioms Paula.Crosstalk.valid
+#print axioms Paula.Crosstalk.counts
+#print axioms Paula.Crosstalk.ordered
+#print axioms Paula.Crosstalk.bits
+#print axioms Paula.Crosstalk.network
+#print axioms Paula.Crosstalk.population
