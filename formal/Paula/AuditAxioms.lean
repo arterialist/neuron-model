@@ -110,3 +110,15 @@ import Paula
 #print axioms Paula.Timing.binary
 #print axioms Paula.Timing.contraction
 #print axioms Paula.Timing.same_origins
+#print axioms Paula.Instrument.arrival
+#print axioms Paula.Instrument.occupied
+#print axioms Paula.Instrument.comparison
+#print axioms Paula.Instrument.from_learning
+#print axioms Paula.Instrument.overwrite
+#print axioms Paula.Instrument.two_can_overlap
+#print axioms Paula.Instrument.one_from_birth
+#print axioms Paula.Instrument.exact_path
+#print axioms Paula.Instrument.unique
+#print axioms Paula.Instrument.pursuit
+#print axioms Paula.Instrument.persistence
+#print axioms Paula.Instrument.balanced
