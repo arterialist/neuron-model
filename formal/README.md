@@ -16,3 +16,11 @@ lake build
 lake env lean Paula/AuditAxioms.lean
 cd .. && uv run python formal/verify_ports.py
 ```
+
+### What the checks cover
+
+The port comparisons are finite tests. The multi-tick equivalence theorem assumes a matching one-step transition. It does not prove every implementation meets that assumption. The single-cell checks compare four fixtures. The recurrent fixture uses three cells, two modulator channels, fixed terminal releases, one-tick axonal delays and no retrograde plasticity. The comparator requires complete, finite trajectories with matching ticks, spike outputs and last-fire times.
+
+In the exact-rational legacy rule the scalar error magnitude applies when the plastic and modulation errors vanish. The general Python legacy rule uses the full vector norm. The Lean connectome consumes pending retrograde events but does not generate new ones. The vanilla tensor port accepts integer dendritic delays from 0 through 63 and axonal delays from 1 to one less than the wheel size. The batched matrix kernel and task-specific circuits need independent checks.
+
+Run `python -m pytest tests/test_event_conformance.py` to exercise malformed traces, delay boundaries and a simultaneous spike and retrograde arrival.

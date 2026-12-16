@@ -1840,11 +1840,9 @@ class PAULAConnectome:
     and ONE connectivity graph advancing synchronously on one discrete clock.
 
     Supports:
-      1. Exact Multi-Neuron Closed-Loop Vanilla Mode (`step_tick_vanilla`) matching
-         Lean 4 `Paula.Connectome.stepConnectome`, Python `NeuronNetwork`, and
-         compiled Rust `NetworkCore` across axonal delays, dendritic delays,
-         neuromodulatory `u_o.mod -> u_i.adapt -> M_vector`, passive weight
-         decay, retrograde updates, and all 3 postsynaptic plasticity modes.
+      1. Vanilla event dynamics (step_tick_vanilla). The port conformance
+         suite checks specific trajectories with fixed terminal modulation
+         and retrograde updates disabled. See formal/README.md for scope.
       2. Batched Unified Connectome Simulation (`init_state`, `step_tick`) with
          anatomical slice routing via `(W_exc, W_inh, W_apical, W_mod)`, PV
          shunting inhibition per region, SFA, Larkum BAC apical gating, and
@@ -2057,12 +2055,14 @@ class PAULAConnectome:
         u_adapt: Tuple[float, float] = (0.2, 0.3),
     ) -> None:
         ni, si = int(nid), int(sid)
+        d_int = int(distance_to_hillock)
+        if d_int != distance_to_hillock or not 0 <= d_int < self._ring_len:
+            raise ValueError(f"dendritic delay must be an integer in [0, {self._ring_len})")
         self.syn_present[ni, si] = True
         self.u_i_info[ni, si] = float(u_info)
         self.u_i_plast[ni, si] = float(u_plast)
         self.u_i_adapt[ni, si, 0] = float(u_adapt[0])
         self.u_i_adapt[ni, si, 1] = float(u_adapt[1])
-        d_int = max(0, int(distance_to_hillock))
         self.syn_distance[ni, si] = d_int
         self.syn_decay_pow[ni, si] = float(self.delta_decay[ni].item()) ** float(d_int)
 
@@ -2093,7 +2093,9 @@ class PAULAConnectome:
         delay: int = 1,
     ) -> None:
         tf = self._term_map[(int(src_nid), int(term_id))]
-        d_val = max(1, int(delay))
+        d_val = int(delay)
+        if d_val != delay or not 1 <= d_val < self.wheel_size:
+            raise ValueError(f"axonal delay must be an integer in [1, {self.wheel_size})")
         self.syn_src_term[int(dst_nid), int(dst_syn)] = tf
         # Tuple stored per source neuron: (term_flat, dst_nid, dst_syn, delay)
         self.edges_by_src[int(src_nid)].append((tf, int(dst_nid), int(dst_syn), d_val))
@@ -2109,8 +2111,8 @@ class PAULAConnectome:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Advance entire N-neuron closed-loop PAULA connectome on ONE global clock.
 
-        100% mathematically equivalent to Lean 4 `Paula.Connectome.stepConnectome`,
-        Python `NeuronNetwork.run_tick`, and compiled Rust `NetworkCore.step_tick`.
+        Match the reference clock order. Arriving spikes use the terminal
+        modulation available before retrograde events on this tick.
         """
         tick = int(current_tick)
         slot = tick % self.wheel_size
@@ -2119,16 +2121,7 @@ class PAULAConnectome:
         self.pre_wheel[slot] = []
         self.retro_wheel[slot] = []
 
-        # 1. Process arrived retrograde events on presynaptic terminals
-        for tf, err_info, err_m0, err_m1 in arr_retro:
-            owner = self.term_owner[tf]
-            eta_r = float(self.eta_retro[owner].item())
-            if eta_r > 0.0:
-                self.u_o_info[tf] = float(max(-100.0, min(100.0, self.u_o_info[tf] + eta_r * err_info)))
-                self.u_o_mod[tf][0] = float(max(-2.0, min(2.0, self.u_o_mod[tf][0] + eta_r * err_m0)))
-                self.u_o_mod[tf][1] = float(max(-2.0, min(2.0, self.u_o_mod[tf][1] + eta_r * err_m1)))
-
-        # 2. Gather external sensory inputs and arrived axonal presynaptic spikes into synapse buffers
+        # 1. Gather external sensory inputs and arrived axonal presynaptic spikes into synapse buffers
         self.buf_info.zero_()
         self.buf_plast.zero_()
         self.buf_mod.zero_()
@@ -2151,6 +2144,15 @@ class PAULAConnectome:
                 um = self.u_o_mod[tf]
                 self.buf_mod[dst_n, dst_s, 0] += float(um[0])
                 self.buf_mod[dst_n, dst_s, 1] += float(um[1])
+
+        # 2. Process arrived retrograde events on presynaptic terminals
+        for tf, err_info, err_m0, err_m1 in arr_retro:
+            owner = self.term_owner[tf]
+            eta_r = float(self.eta_retro[owner].item())
+            if eta_r > 0.0:
+                self.u_o_info[tf] = float(max(-100.0, min(100.0, self.u_o_info[tf] + eta_r * err_info)))
+                self.u_o_mod[tf][0] = float(max(-2.0, min(2.0, self.u_o_mod[tf][0] + eta_r * err_m0)))
+                self.u_o_mod[tf][1] = float(max(-2.0, min(2.0, self.u_o_mod[tf][1] + eta_r * err_m1)))
 
         # 3. Section 5.A: Neuromodulation, F_avg, dynamic r / b / t_ref across all N neurons
         mod_scale = torch.where(

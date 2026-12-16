@@ -84,7 +84,7 @@ SCENARIOS = [
     },
 ]
 
-FIELDS = ["S", "O", "F_avg", "M0", "M1", "r", "b", "t_ref", "w0", "w1"]
+FIELDS = ["S", "O", "t_last_fire", "F_avg", "M0", "M1", "r", "b", "t_ref", "w0", "w1"]
 
 
 def make_inputs(n: int, mod_on: bool) -> List[Dict[str, Any]]:
@@ -153,6 +153,7 @@ def run_python_port(sc: Dict[str, Any]) -> List[Dict[str, float]]:
             "tick": t,
             "S": float(n.S),
             "O": float(n.O),
+            "t_last_fire": float(n.t_last_fire),
             "F_avg": float(n.F_avg),
             "M0": float(n.M_vector[0]),
             "M1": float(n.M_vector[1]),
@@ -189,6 +190,7 @@ def run_rust_port(sc: Dict[str, Any]) -> List[Dict[str, float]]:
             "tick": t,
             "S": float(n.S),
             "O": float(n.O),
+            "t_last_fire": float(n.t_last_fire),
             "F_avg": float(n.F_avg),
             "M0": float(n.M_vector[0]),
             "M1": float(n.M_vector[1]),
@@ -250,6 +252,7 @@ def run_pytorch_port(sc: Dict[str, Any]) -> List[Dict[str, float]]:
             "tick": t,
             "S": float(lyr.S[0].item()),
             "O": float(lyr.O[0].item()),
+            "t_last_fire": float(lyr.t_last_fire[0].item()),
             "F_avg": float(lyr.F_avg[0].item()),
             "M0": float(lyr.M_vector[0, 0].item()),
             "M1": float(lyr.M_vector[0, 1].item()),
@@ -325,6 +328,7 @@ def run_connectome_3n_port(use_rust: bool) -> List[List[Dict[str, float]]]:
                 "tick": t,
                 "S": float(n.S),
                 "O": float(n.O),
+                "t_last_fire": float(n.t_last_fire),
                 "F_avg": float(n.F_avg),
                 "M0": float(n.M_vector[0]),
                 "M1": float(n.M_vector[1]),
@@ -397,6 +401,7 @@ def run_connectome_3n_pytorch_port() -> List[List[Dict[str, float]]]:
                 "tick": t,
                 "S": float(conn.S[ni].item()),
                 "O": float(conn.O[ni].item()),
+                "t_last_fire": float(conn.t_last_fire[ni].item()),
                 "F_avg": float(conn.F_avg[ni].item()),
                 "M0": float(conn.M_vector[ni, 0].item()),
                 "M1": float(conn.M_vector[ni, 1].item()),
@@ -411,21 +416,29 @@ def run_connectome_3n_pytorch_port() -> List[List[Dict[str, float]]]:
 
 
 def max_err(ref: List[Dict[str, float]], cand: List[Dict[str, float]]) -> Dict[str, float]:
-    errs = {}
-    for f in FIELDS:
-        errs[f] = max(abs(r[f] - c[f]) for r, c in zip(ref, cand))
-    errs["MAX_ALL"] = max(errs.values())
-    return errs
+    return max_err_connectome([[r] for r in ref], [[c] for c in cand])
 
 
 def max_err_connectome(
     ref: List[List[Dict[str, float]]], cand: List[List[Dict[str, float]]]
 ) -> Dict[str, float]:
+    """Reject missing events and invalid numbers before comparing tolerances."""
+    if not ref or not ref[0] or len(ref) != len(cand):
+        raise ValueError(f"invalid trace lengths: {len(ref)} and {len(cand)}")
     errs = {f: 0.0 for f in FIELDS}
-    for rt, ct in zip(ref, cand):
-        for rn, cn in zip(rt, ct):
+    for t, (rt, ct) in enumerate(zip(ref, cand, strict=True)):
+        if len(rt) != len(ref[0]) or len(ct) != len(rt):
+            raise ValueError(f"unexpected population size at tick {t}")
+        for i, (rn, cn) in enumerate(zip(rt, ct, strict=True)):
+            if rn["tick"] != t or cn["tick"] != t:
+                raise ValueError(f"misaligned trace at tick {t}, cell {i}")
             for f in FIELDS:
-                errs[f] = max(errs[f], abs(rn[f] - cn[f]))
+                a, b = rn[f], cn[f]
+                if not math.isfinite(a) or not math.isfinite(b):
+                    raise ValueError(f"nonfinite {f} at tick {t}, cell {i}")
+                if f in ("O", "t_last_fire") and a != b:
+                    raise ValueError(f"event mismatch in {f} at tick {t}, cell {i}: {a} vs {b}")
+                errs[f] = max(errs[f], abs(a - b))
     errs["MAX_ALL"] = max(errs.values())
     return errs
 
