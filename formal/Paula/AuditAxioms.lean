@@ -86,3 +86,7 @@ import Paula
 #print axioms Paula.Burst.signs
 #print axioms Paula.Burst.learning
 #print axioms Paula.Burst.paired
+#print axioms Paula.Association.mark
+#print axioms Paula.Association.membership
+#print axioms Paula.Association.fixed
+#print axioms Paula.Association.collision
