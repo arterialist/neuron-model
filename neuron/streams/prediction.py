@@ -83,12 +83,15 @@ def doublets(graph: Graph, name: str, contexts, targets, *, bins=8, lag=7,
     return Predictor(relay, tuple(plastic), forecast)
 
 
-def temporal_graph(channels, *, period=8, history=2, bins=8, **params):
+def temporal_graph(channels, *, period=8, history=2, bins=8, teaching_shift=0,
+                   teaching_delay=0, **params):
     """Binary channel prediction with a fixed receptor clock and no host phases.
 
     After birth, the sampler's recurrent spike supplies a bias every period.
     Signed immediate/delayed afferents implement selective ON, OFF, sustained
     and quiet responses. Shorter histories omit one or both contrast inputs.
+    The shift and delay apply to the teaching projection only, at graph
+    construction, for specificity and timing controls.
     """
     if history not in (0, 1, 2) or not 6 <= period <= 62:
         raise ValueError("unsupported temporal context")
@@ -113,8 +116,8 @@ def temporal_graph(channels, *, period=8, history=2, bins=8, **params):
     # Context t+2, read t+4, forecast t+5. A delayed afferent copy
     # supplies the teaching modulator at t+period+2.
     teacher = graph.population("teaching", channels, Cell(0.5))
-    for aff, teach in zip(y, teacher, strict=True):
-        graph.connect(aff, teach, 1)
+    for ch, teach in enumerate(teacher):
+        graph.connect(y[(ch + teaching_shift) % channels], teach, 1, delay=teaching_delay)
     pc = doublets(graph, "prediction", contexts, teacher, bins=bins, lag=period - 1, **params)
     return graph, pc
 
