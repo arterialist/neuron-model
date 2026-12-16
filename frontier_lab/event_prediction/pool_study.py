@@ -38,14 +38,14 @@ def design():
                 platform=platform.platform())
 
 
-def world(seed, name):
+def world(seed, name, *, family=310, rows=N):
     check(name in WORLDS, "unknown world")
-    rng = np.random.Generator(np.random.PCG64([seed, 310]))
+    rng = np.random.Generator(np.random.PCG64([seed, family]))
     initial = rng.random(16) < .5
-    common = np.repeat(rng.random((N, 2)) < HAZARD, 8, axis=1)
-    individual = rng.random((N, 16)) < HAZARD
+    common = np.repeat(rng.random((rows, 2)) < HAZARD, 8, axis=1)
+    individual = rng.random((rows, 16)) < HAZARD
     common[0] = individual[0] = False
-    innovation = rng.random((N, 16))
+    innovation = rng.random((rows, 16))
     event = dict(shared=common, independent=individual,
                  stationary=np.zeros_like(common), pulse=common)[name]
     flip = event if name == "pulse" else np.cumsum(event, axis=0)%2 == 1
@@ -54,7 +54,7 @@ def world(seed, name):
     return y, dict(initial=initial, event=event, high=high)
 
 
-def wiring(seed, condition):
+def wiring(seed, condition, *, relay_depth=0, advice_delay=0):
     check(condition in CONDITIONS, "unknown condition")
     donors, dest = groups(np.repeat([0, 1], 8), seed)
     check(len(donors) == 4 and all(len(t) == 4 for t in donors), "donor coverage")
@@ -72,7 +72,9 @@ def wiring(seed, condition):
             check(all((i//8 != ch//8) == (condition in remote) for i in donors[route]),
                   "wrong receiving field")
     case = condition if condition in CASES else "intact"
-    return pooling(donors, dest, case=case, spread_order=order), case, order
+    brain = pooling(donors, dest, case=case, spread_order=order,
+                    relay_depth=relay_depth, advice_delay=advice_delay)
+    return brain, case, order
 
 
 def preflight(seed):
@@ -129,13 +131,17 @@ def validate_record(path, data):
 
 def record(root, seed, condition, *, verify):
     check(seed in SEEDS, "unexpected seed")
+    record_frozen(root, seed, condition, verify, design(), wiring, world, condition == "intact")
+
+
+def record_frozen(root, seed, condition, verify, stamp_data, assemble, generate, paired):
     start = time.perf_counter(), time.process_time()
     stamp = root/"freeze.json"
-    check(json.loads(stamp.read_text()) == design(), "unfrozen source or design")
+    check(json.loads(stamp.read_text()) == stamp_data, "unfrozen source or design")
     job = root/f"{seed}-{condition}"
     if not verify:
         job.mkdir()
-    p, case, order = wiring(seed, condition)
+    p, case, order = assemble(seed, condition)
     g = p.graph
     identity = dict(seed=seed, condition=condition, inputs=list(p.recipients),
                     neurons=len(g.cells), contacts=sum(map(len, g.inputs)),
@@ -146,9 +152,9 @@ def record(root, seed, condition, *, verify):
     files, times = {}, {}
     for name in WORLDS:
         before = time.perf_counter(), time.process_time()
-        x, truth = world(seed, name)
+        x, truth = generate(seed, name)
         # Only the fixed binary signal crosses the receptor boundary.
-        result = capture(p, x, case, at=AT if condition == "intact" else None, spread_order=order)
+        result = capture(p, x, case, at=AT if paired else None, spread_order=order)
         result.update(truth)
         path = job/f"{name}.npz"
         if not verify:

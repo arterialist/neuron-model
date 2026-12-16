@@ -145,6 +145,14 @@ def restore(p, data, disconnected=False, step=STEP):
             full[a:, phase, dst] = x
         selectors = np.arange(k) < data["gates"][s, ..., None]
         put(p.gates, GATE, selectors)
+        for lag, region in enumerate(p.relayed, start=1):
+            a = max(0, lag-start)
+            bits = np.zeros_like(selectors)
+            if a < m:
+                bits[a:] = np.arange(k) < data["gates"][start+a-lag:stop-lag, ..., None]
+            put(region, GATE, bits)
+            if lag == p.advice_delay:
+                selectors = bits
         fast = selectors[:, :, p.recipients, :, None]
         if disconnected:
             fast = np.zeros_like(fast)

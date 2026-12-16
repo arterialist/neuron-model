@@ -101,3 +101,12 @@ import Paula
 #print axioms Paula.Pooling.different
 #print axioms Paula.Pooling.slow_compensation
 #print axioms Paula.Pooling.regret
+#print axioms Paula.Timing.decay
+#print axioms Paula.Timing.contrast
+#print axioms Paula.Timing.realized
+#print axioms Paula.Timing.add
+#print axioms Paula.Timing.interpolate
+#print axioms Paula.Timing.at_most_one
+#print axioms Paula.Timing.binary
+#print axioms Paula.Timing.contraction
+#print axioms Paula.Timing.same_origins

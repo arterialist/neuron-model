@@ -39,6 +39,13 @@ class Pool:
     returns: tuple[tuple[int, int], ...]
     teacher: tuple[tuple[int, int], ...]
 
+    relayed: tuple[range, ...] = ()
+    advice_delay: int = 0
+
+    @property
+    def delivered(self):
+        return self.relayed[self.advice_delay-1] if self.advice_delay else self.gates
+
     @property
     def width(self):
         return len(self.recipients)
@@ -185,7 +192,7 @@ def _route_spread(g, gates, groups, order, slots):
 
 
 def pooling(populations, recipients, *, horizons=(1, 4, 20), bins=16, slots=4, window=4,
-            case="intact", spread_order=None):
+            case="intact", spread_order=None, relay_depth=0, advice_delay=0):
     """One disjoint partition of all channels, one donor index per recipient.
 
     A control may deliberately use a channel's own group. Membership is fixed
@@ -203,6 +210,8 @@ def pooling(populations, recipients, *, horizons=(1, 4, 20), bins=16, slots=4, w
             or bins not in (2, 4, 8, 16, 32) or slots not in (1, 2, 4, 8)
             or not 1 <= window <= 16 or max(map(len, groups))*window*6*bins+1 >= 4096
             or not 1 <= min(horizons) <= max(horizons) <= 32 or len(set(horizons)) != len(horizons)
+            or type(relay_depth) is not int or type(advice_delay) is not int
+            or not 0 <= advice_delay <= relay_depth <= 32
             or case not in CASES or (case == "half" and slots == 1)):
         raise ValueError("unsupported pooling geometry or condition")
     g = Graph()
@@ -230,10 +239,19 @@ def pooling(populations, recipients, *, horizons=(1, 4, 20), bins=16, slots=4, w
                 or any(len(groups[i]) != len(groups[j]) for i, j in enumerate(order))):
             raise ValueError("spread permutation must preserve donor counts")
         _route_spread(g, gates, groups, order, slots)
-    send, report, returns = _transmit(g, n, bins, slots, horizons, (fast, slow), gates,
+    # Match the full relay chain across conditions. Each terminal still uses
+    # the same fixed four-tick return, only the presynaptic source changes.
+    relayed = [gates]
+    for age in range(1, relay_depth+1):
+        copy = g.population(f"comparison.{age}", len(gates), Cell(.5))
+        for x, y in zip(relayed[-1], copy, strict=True):
+            g.connect(x, y, 1., delay=PERIOD-1)
+        relayed.append(copy)
+    source = relayed[advice_delay]
+    send, report, returns = _transmit(g, n, bins, slots, horizons, (fast, slow), source,
                                       address, len(groups), case)
     return Pool(g, groups, address, horizons, bins, slots, window, fast, slow, mag, both,
-                gates, send, report, returns, teacher)
+                gates, send, report, returns, teacher, tuple(relayed[1:]), advice_delay)
 
 
 def currents(samples, birth):

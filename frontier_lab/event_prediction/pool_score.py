@@ -21,12 +21,13 @@ COMPETE = ("zero", "persistence", "jeffreys", "exact_fast", "exact_slow", "exact
            "remote_ls", "past_ls", "sign_ls", "exponential")
 
 
-def validate(root):
+def validate(root, *, stamp_data=None):
+    scoped = design() if stamp_data is None else stamp_data
     stamp = root/"freeze.json"
-    check(json.loads(stamp.read_text()) == design(), "stamp no longer matches")
+    check(json.loads(stamp.read_text()) == scoped, "stamp no longer matches")
     files = {}
-    for seed in SEEDS:
-        for name in CONDITIONS:
+    for seed in scoped["seeds"]:
+        for name in scoped["cases"]:
             folder = root/f"{seed}-{name}"
             first, second = (json.loads((folder/(k+".json")).read_text())
                              for k in ("record", "replay"))

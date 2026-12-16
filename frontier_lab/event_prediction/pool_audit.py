@@ -69,7 +69,9 @@ def observe(p: Pool, z, *, disconnected=False):
         equal(mag[..., side], np.arange(b)[None, :, None] < signed[:, None], "spread")
     gates = read_phase(z, p.gates, GATE, "selector").reshape(-1, h, len(p.populations), k)
     check(np.all(gates[..., 1:] <= gates[..., :-1]), "unordered gate")
-    selector = gates[:, :, p.recipients, :, None]
+    routed = (gates if p.delivered == p.gates else
+              read_phase(z, p.delivered, GATE, "delayed gate").reshape(gates.shape))
+    selector = routed[:, :, p.recipients, :, None]
     if disconnected:
         selector = np.zeros_like(selector)
     cells = read_phase(z, p.transmission, TRANSMIT, "transmission")
@@ -142,6 +144,9 @@ def precision(y, bins, ideal, state):
 
 
 def prior(x, lag):
+    if lag == 0:
+        return x.copy()
+    check(lag > 0, "future access")
     out = np.zeros_like(x)
     if lag < len(x):
         out[lag:] = x[:-lag]
@@ -189,6 +194,8 @@ def oracle(p: Pool, y, actual: Signals, case="intact", *, diagnostics=None, spre
         fits.append(best)
     choice = np.stack(fits, axis=1)
     equal(choice, actual.gates, "minimum squared loss")
+    if p.advice_delay:
+        choice = prior(choice, p.advice_delay)
     if case == "no_return":
         choice = np.zeros_like(choice)
     a = choice[:, :, p.recipients]
