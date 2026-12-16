@@ -45,3 +45,8 @@ import Paula
 #print axioms Paula.Doublet.repeated_read
 #print axioms Paula.Doublet.compensated
 #print axioms Paula.Doublet.example_pair
+#print axioms Paula.Evidence.bound
+#print axioms Paula.Evidence.comparison
+#print axioms Paula.Evidence.neutral
+#print axioms Paula.Evidence.update
+#print axioms Paula.Evidence.sign_error

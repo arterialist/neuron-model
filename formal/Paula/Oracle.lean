@@ -90,7 +90,8 @@ def makeInputs (n : Nat) (modOn : Bool) : List TickInput :=
 def stateToJson (tick : Int) (st : NeuronState) : String :=
   let w0 := match st.synapses[0]? with | some s => s.u_info | none => 0
   let w1 := match st.synapses[1]? with | some s => s.u_info | none => 0
-  s!"\{\"tick\":{tick},\"S\":{formatRatFloat st.S},\"O\":{formatRatFloat st.O},\"t_last_fire\":{st.t_last_fire},\"F_avg\":{formatRatFloat st.F_avg},\"M0\":{formatRatFloat st.M0},\"M1\":{formatRatFloat st.M1},\"r\":{formatRatFloat st.r},\"b\":{formatRatFloat st.b},\"t_ref\":{formatRatFloat st.t_ref},\"w0\":{formatRatFloat w0},\"w1\":{formatRatFloat w1}}"
+  let w2 := match st.synapses[2]? with | some s => s.u_info | none => 0
+  s!"\{\"tick\":{tick},\"S\":{formatRatFloat st.S},\"O\":{formatRatFloat st.O},\"t_last_fire\":{st.t_last_fire},\"F_avg\":{formatRatFloat st.F_avg},\"M0\":{formatRatFloat st.M0},\"M1\":{formatRatFloat st.M1},\"r\":{formatRatFloat st.r},\"b\":{formatRatFloat st.b},\"t_ref\":{formatRatFloat st.t_ref},\"w0\":{formatRatFloat w0},\"w1\":{formatRatFloat w1},\"w2\":{formatRatFloat w2}}"
 
 def traceScenario (name : String) (P : NeuronParams) (st0 : NeuronState) (inps : List TickInput) : String :=
   let rec go (t : Int) (st : NeuronState) (xs : List TickInput) (acc : List String) : List String :=
@@ -186,6 +187,50 @@ def doubletInputs : List (List Paula.Connectome.ExtSpike) :=
     else if t % 9 == 7 && (t < 90 || t >= 135) then [{ spike with neuron_idx := 1 }]
     else []
 
+/-- Isolated evidence comparator. The same context is read twice,
+    either safely or with the second read inside the OFF learning window. -/
+def makeEvidence (late : Bool) : Paula.Connectome.ConnectomeState :=
+  let p := { baseParams .rewardHebb 1 with
+    delta_decay := 1, beta_avg := 7 / 8, eta_post := 0, eta_retro := 0,
+    c := 1, inv_lambda := 1, r_base := 1 / 2, b_base := 1 / 2,
+    gamma0 := 0, gamma1 := 0, w_r0 := 0, w_r1 := 0, w_b0 := 0, w_b1 := 0,
+    w_tref0 := 0, w_tref1 := 0, lower_t_ref := 2, upper_t_ref := 2 }
+  let r := { p with upper_t_ref := 3 }
+  let e := { r with eta_post := 1 / 1048576, rh_decay := 0, w_min := 0, w_max := 1 }
+  let sense := initState p 1 0 0 0 0 0
+  let three (a : NeuronState) (w f : Rat) (d : Nat) : NeuronState :=
+    { a with synapses := (a.synapses.map fun s => {s with u_adapt0 := 1, u_adapt1 := 1}) ++
+        [{ u_info := w, u_plast := f, u_adapt0 := 1, u_adapt1 := 1, delay := d }] }
+  let relay := three (initState r 1 1 0 0 0 6) 1 0 (if late then 4 else 1)
+  let bank := three (initState e (1/2+5/16777216) 1 0 0 0 0) 0 (-1) 0
+  let out := three (initState r 1 (-2) 0 0 0 8) (-2) 0 (if late then 6 else 3)
+  let signal : TerminalState := { uo_info := 1, uo_mod0 := 0, uo_mod1 := 0 }
+  { params := [p, p, p, r, e, r]
+    neurons := [sense, sense, sense, relay, bank, out]
+    terminals := [[signal], [{ signal with uo_mod1 := 13/16 }], [{ signal with uo_mod1 := 3/16 }],
+      [{ signal with uo_mod0 := 1 }], [signal], []]
+    edges := [
+      { src := 0, term_idx := 0, dst := 3, dst_syn := 0, delay := 1 },
+      { src := 0, term_idx := 0, dst := 3, dst_syn := 1, delay := 1 },
+      { src := 0, term_idx := 0, dst := 3, dst_syn := 2, delay := 1 },
+      { src := 3, term_idx := 0, dst := 4, dst_syn := 0, delay := 1 },
+      { src := 1, term_idx := 0, dst := 4, dst_syn := 1, delay := 1 },
+      { src := 2, term_idx := 0, dst := 4, dst_syn := 2, delay := 1 },
+      { src := 4, term_idx := 0, dst := 5, dst_syn := 0, delay := 1 },
+      { src := 0, term_idx := 0, dst := 5, dst_syn := 1, delay := 1 },
+      { src := 0, term_idx := 0, dst := 5, dst_syn := 2, delay := 1 }
+    ]
+    pre_wheel := []
+    retro_wheel := [] }
+
+def evidenceInputs : List (List Paula.Connectome.ExtSpike) :=
+  (List.range 190).map fun t =>
+    let spike : Paula.Connectome.ExtSpike :=
+      { neuron_idx := 0, syn_idx := 0, info := 1, mod0 := 0, mod1 := 0 }
+    if t % 9 == 0 && t < 189 then [spike]
+    else if t % 9 == 7 then [{ spike with neuron_idx := if 45 ≤ t && t < 81 then 1 else 2 }]
+    else []
+
 end Paula.Oracle
 
 open Paula.Oracle
@@ -210,4 +255,6 @@ def main : IO Unit := do
   let s5 :=
     traceConnectome "connectome_3n_closed_loop" makeConnectome3N (makeConnectomeInputs 30)
   let s6 := traceConnectome "predictive_doublet" makeDoublet doubletInputs
-  IO.println ("{" ++ String.intercalate "," [s1, s2, s3, s4, s5, s6] ++ "}")
+  let s7 := traceConnectome "evidence_safe" (makeEvidence false) evidenceInputs
+  let s8 := traceConnectome "evidence_late" (makeEvidence true) evidenceInputs
+  IO.println ("{" ++ String.intercalate "," [s1, s2, s3, s4, s5, s6, s7, s8] ++ "}")
