@@ -60,3 +60,9 @@ import Paula
 #print axioms Paula.Peak.absorbing
 #print axioms Paula.Peak.maximum
 #print axioms Paula.Peak.counts
+#print axioms Paula.Ports.upper_rate
+#print axioms Paula.Ports.sustain
+#print axioms Paula.Ports.margins
+#print axioms Paula.Ports.threshold
+#print axioms Paula.Ports.prior_safe
+#print axioms Paula.Ports.prior_counterexample
