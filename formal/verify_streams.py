@@ -83,17 +83,19 @@ def tensor(g, x):
     import torch
     from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
 
+    delay = max(8, max(e.delay for inputs in g.inputs for e in inputs))
+
     def params(c):
         return PAULASpikingConfig(
             delta_decay=1., beta_avg=0.875, eta_post=c.eta, weight_decay_tau=0., rh_decay=c.rho,
             nm_plasticity_kappa=1., c=1, lambda_param=1., p=1., r_base=c.threshold, b_base=c.threshold,
             gamma=(0., 0.), w_r=(0., -c.teaching_drop), w_b=(0., -c.teaching_drop),
             w_tref=(0., 0.), w_min=0. if c.eta else -100., w_max=1. if c.eta else 100.,
-            plasticity_mode="reward_hebb", metaplastic_consolidation=False, max_delay=8,
+            plasticity_mode="reward_hebb", metaplastic_consolidation=False, max_delay=delay,
         )
 
     net = PAULAConnectome([(str(i), 1, params(c)) for i, c in enumerate(g.cells)],
-                          max_syns=max(map(len, g.inputs)), wheel_size=16, device=torch.device("cpu"))
+                          max_syns=max(map(len, g.inputs)), wheel_size=max(16, delay+1), device=torch.device("cpu"))
     for i, ports in enumerate(g.inputs):
         net.set_tref_bounds(2., float(max(2, len(ports))), region=str(i))
     net.reset_vanilla_state()
@@ -106,11 +108,13 @@ def tensor(g, x):
         for s, e in enumerate(contacts):
             net.add_synapse(i, s, distance_to_hillock=e.delay, u_info=e.weight,
                             u_plast=e.fixed, u_adapt=(1., 1.))
-            if e.src not in terminals:
-                net.add_terminal(e.src, 0, u_o_info=e.release, u_o_mod=e.mod, distance_from_hillock=1)
-                terminals[e.src] = (e.release, e.mod)
-            assert terminals[e.src] == (e.release, e.mod)
-            net.add_edge(e.src, 0, i, s, delay=1)
+            terms = terminals.setdefault(e.src, {})
+            channel = (e.release, e.mod)
+            if channel not in terms:
+                terms[channel] = len(terms)
+                net.add_terminal(e.src, terms[channel], u_o_info=e.release, u_o_mod=e.mod,
+                                 distance_from_hillock=1)
+            net.add_edge(e.src, terms[channel], i, s, delay=1)
     rows = []
     for t, frame in enumerate(x):
         net.step_tick_vanilla(current_tick=t, ext_spikes=[(i, 0, float(v)) for i, v in enumerate(frame)],

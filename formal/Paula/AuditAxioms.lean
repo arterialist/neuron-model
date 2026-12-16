@@ -50,3 +50,6 @@ import Paula
 #print axioms Paula.Evidence.neutral
 #print axioms Paula.Evidence.update
 #print axioms Paula.Evidence.sign_error
+#print axioms Paula.Prospective.selected
+#print axioms Paula.Prospective.ordered
+#print axioms Paula.Prospective.protected_read
