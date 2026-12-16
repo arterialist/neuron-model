@@ -231,3 +231,79 @@ def test_coincidence_is_not_a_valid_forecast():
     assert r.spikes(pc.forecast)[3].sum() == 1
     assert r.trace[2, 0, TRACE.index("M0")] == 2
     assert r.trace[2, 0, TRACE.index("weight")] == 0
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_static_mixed_fanin_and_clipping(native):
+    """Vary the firing rules and delay order in one recurrent graph."""
+    g = Graph()
+    a, b, c = g.sensors("drive", 3)
+    u, v = g.population("exact", 2, Cell(.5))
+    z = g.population("high", 1, Cell(1000.01))[0]
+    w = g.population("learn", 1, Cell(.375, eta=.125, rho=.0625, teaching_drop=.25,
+                                     refractory=2, gamma=(0., .5), tau=2.))[0]
+    g.connect(a, u, .25)
+    g.connect(b, u, .25, delay=1)
+    g.connect(w, u, 1., release=.5, delay=63)
+    g.connect(u, v, -.5, delay=62)
+    g.connect(v, v, .5, delay=5)
+    g.connect(c, v, 1., delay=63)
+    g.connect(a, z, 1., fixed=2**20 - 1)
+    g.connect(b, z, -1., fixed=1 - 2**20)
+    g.connect(v, z, 2**-16)
+    g.connect(v, w, .5, delay=1)
+    g.connect(u, w, .25, mod=(0., 1.))
+    g.connect(a, w, .5, fixed=.5)
+    x = np.random.default_rng(44).integers(2, size=(170, 3))
+    r = compare(g, x, native)
+    assert not r.spikes([z]).any()
+    assert r.spikes([u, v, w]).sum(0).min() > 0
+    assert set(np.unique(r.trace[:, 9, 0])) >= {-1000., 1000.}
+
+
+def test_static_pending_cut_silence_and_duplicate_observers():
+    g = Graph()
+    a = g.sensors("drive", 1)[0]
+    u = g.population("static", 1, Cell(.5))[0]
+    g.connect(a, u, .75, delay=63)
+    g.connect(a, u, -.25)
+    probes = [(a, 0), (u, 1), (u, 0), (a, 0), (u, 0)]
+    x = np.zeros((11_300, 1), np.float32)
+    x[:8] = x[-100:-75] = 1.
+    complete = g.compile().run(x, trace=probes)
+    np.testing.assert_array_equal(complete.trace[:, :1], complete.trace[:, 3:4])
+    np.testing.assert_array_equal(complete.trace[:, 2], complete.trace[:, 4])
+    assert complete.trace[7000, 1, 3] == complete.trace[11000, 1, 3] > 0.
+    assert complete.trace[1, 1, 0] == -.25
+    net = g.compile()
+    starts = [0, 1, 2, 8, 63, 64, 70, 96, 10800, 11211, len(x)]
+    for i, (lo, hi) in enumerate(zip(starts[:-1], starts[1:], strict=True)):
+        if lo == 2:
+            # The incoming axon may be cut. The pulse already in the
+            # dendrite must survive, alongside the simultaneous inhibition.
+            cut = net.cut_branch([(u, 0)])
+            buf = cut.run(np.ones((72, 1)), trace=probes)
+            np.testing.assert_array_equal(np.flatnonzero(buf.spikes([u])), [62])
+            assert buf.trace[62, 1, -1] == .5
+            assert not buf.trace[:, 2, 9:11].any()
+        left, right = (net, net.branch()) if i % 2 else (net.branch(), net)
+        obs = left.run(x[lo:hi], trace=probes)
+        assert obs.trace.tobytes() == complete.trace[lo:hi].tobytes()
+        assert obs.packed.tobytes() == right.run(x[lo:hi]).packed.tobytes()
+        assert obs.packed.tobytes() == complete.packed[lo:hi].tobytes()
+
+
+def test_static_large_integer_cancellation_and_fallback():
+    g = Graph()
+    a = g.sensors("input", 1)[0]
+    u, v = g.population("targets", 2, Cell(2**-16))
+    for i in range(4094):
+        g.connect(a, u, 0., fixed=(-1 if i < 2047 else 1) * 2**20)
+    g.connect(a, u, 2**-16)
+    # Outside the exact domain. Reference order is (-big, small, big).
+    # Reassociating the original port order gives a spurious spike.
+    for x in (2**44, -(2**44), 2**-16):
+        g.connect(a, v, 0., fixed=x)
+    out = g.compile().run([[1.], [0.]], trace=[(u, 4094), (v, 2)])
+    np.testing.assert_array_equal(out.spikes([u, v])[1], [1, 0])
+    np.testing.assert_array_equal(out.trace[1, :, -1], [2**-16, 0.])

@@ -3,6 +3,9 @@
 //! after one tick. A delay line carries *pre-update* potentials, never weights.
 //! Dormant cells have S=M=0, no input and positive resting thresholds. Their
 //! only varying quantity is F_avg, caught up in order on activation or read.
+//! Fixed unmodulated cells passing direct() can also defer F_avg after
+//! non-firing arrivals. Their exact, one-tick voltage is reconstructed from
+//! the current. Only the observer uses receipt metadata for this class.
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -14,6 +17,49 @@ type Contact = (usize, f64, usize, f32, [f32; 2], f64);
 type Port = (usize, usize);
 const MASK: usize = HILLOCK_RING_LEN - 1;
 const COLUMNS: usize = 12;
+
+// Precompute a static contact only when every subset sum is exact, so that
+// delivering these potentials directly cannot reorder floating-point noise.
+// A target has <4096 ports. The common scale 2^-16 and magnitude limit
+// 2^20 leave at least four guard bits even with the old (clipped) voltage.
+#[derive(Clone, Copy)]
+struct Terminal {
+    amplitude: f64,
+    cell: u32,
+    port: u16,
+    delay: u8,
+}
+
+#[derive(Clone)]
+struct Integrator {
+    threshold: f64, // zero reserves the ordinary path
+    current: f64,
+    tick: i64,
+    sampled: bool,
+}
+
+impl Integrator {
+    #[inline]
+    fn receive(&mut self, id: usize, v: f64, tick: i64, queue: &mut Vec<usize>) {
+        if self.tick != tick {
+            self.current = 0.;
+            self.tick = tick;
+            queue.push(id);
+        }
+        self.current += v;
+    }
+}
+
+fn direct(p: &Params, incoming: &[Contact]) -> bool {
+    p.1 == 0.
+        && p.4 == 1
+        && p.5 == 1.
+        && !incoming.is_empty()
+        && incoming.iter().all(|&(_, w, _, release, m, fixed)| {
+            let v = release as f64 * (w + fixed);
+            m == [0., 0.] && v.abs() <= 1_048_576. && (v * 65_536.).fract() == 0.
+        })
+}
 
 #[derive(Clone)]
 struct Synapse {
@@ -120,9 +166,8 @@ impl Cell {
         fired
     }
 
-    fn trace(&self, tick: i64, port: usize, bytes: &mut Vec<u8>) {
+    fn trace(&self, tick: i64, port: usize, direct: &Integrator, rate: f64, bytes: &mut Vec<u8>) {
         let active = self.last_visit == tick;
-        let rate = self.at(tick);
         let s = self.synapses.get(port);
         let (weight, info, v) = match s {
             Some(syn) if syn.last_receipt == tick => (syn.w, syn.release, syn.last_potential),
@@ -130,8 +175,25 @@ impl Cell {
             None if active => (1., self.last_current, self.last_current),
             None => (1., 0., 0.),
         };
+        let (voltage, current) = if direct.threshold != 0. {
+            let v = if direct.tick == tick {
+                direct.current
+            } else {
+                0.
+            };
+            (
+                if self.last_fire == tick {
+                    0.
+                } else {
+                    v.clamp(MIN_MEMBRANE_POTENTIAL, MAX_MEMBRANE_POTENTIAL)
+                },
+                v,
+            )
+        } else {
+            (self.s, if active { self.last_current } else { 0. })
+        };
         let values: [f64; COLUMNS] = [
-            self.s,
+            voltage,
             (self.last_fire == tick) as u8 as f64,
             self.last_fire as f64,
             rate,
@@ -142,7 +204,7 @@ impl Cell {
             weight,
             info,
             v,
-            if active { self.last_current } else { 0. },
+            current,
         ];
         for v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
@@ -155,7 +217,9 @@ impl Cell {
 pub struct StreamKernel {
     cells: Vec<Cell>,
     receptors: Vec<usize>,
-    outgoing: Vec<Vec<Port>>,
+    outgoing: Vec<Vec<Terminal>>,
+    direct: Vec<Integrator>,
+    ready: Vec<usize>,
     wheel: Vec<Vec<(usize, f64)>>,
     active: Vec<usize>,
     again: Vec<usize>,
@@ -182,16 +246,54 @@ impl StreamKernel {
             }
         }
         for src in self.spikes.drain(..) {
-            for &(id, port) in &self.outgoing[src] {
-                let cell = &mut self.cells[id];
-                cell.arrivals.push(port);
-                schedule(&mut self.active, id, cell);
+            for terminal in &self.outgoing[src] {
+                let id = terminal.cell as usize;
+                let port = terminal.port as usize;
+                if terminal.delay == u8::MAX {
+                    let cell = &mut self.cells[id];
+                    cell.arrivals.push(port);
+                    schedule(&mut self.active, id, cell);
+                } else {
+                    let d = &mut self.direct[id];
+                    // Only a measurement on this very tick can ask about a
+                    // fixed port's receipt. Its future release is immutable.
+                    if d.sampled {
+                        let syn = &mut self.cells[id].synapses[port];
+                        syn.last_receipt = self.tick;
+                        syn.last_potential = terminal.amplitude;
+                    }
+                    if terminal.delay == 0 {
+                        d.receive(id, terminal.amplitude, self.tick, &mut self.ready);
+                    } else if terminal.amplitude != 0. {
+                        let index = (self.tick as usize + terminal.delay as usize) & MASK;
+                        self.wheel[index].push((id, terminal.amplitude));
+                    }
+                }
             }
         }
         for (id, v) in self.wheel[self.tick as usize & MASK].drain(..) {
-            let cell = &mut self.cells[id];
-            cell.potentials.push(v);
-            schedule(&mut self.active, id, cell);
+            let d = &mut self.direct[id];
+            if d.threshold != 0. {
+                d.receive(id, v, self.tick, &mut self.ready);
+            } else {
+                let cell = &mut self.cells[id];
+                cell.potentials.push(v);
+                schedule(&mut self.active, id, cell);
+            }
+        }
+        for id in self.ready.drain(..) {
+            let d = &self.direct[id];
+            if d.current.min(MAX_MEMBRANE_POTENTIAL) >= d.threshold {
+                // Neither F_avg nor the learning window affects the firing
+                // of this class. Advance F_avg in the original order exactly
+                // before the next spike, or lazily when a trace requests it.
+                let cell = &mut self.cells[id];
+                cell.f = cell.at(self.tick);
+                cell.last_visit = self.tick;
+                cell.last_fire = self.tick;
+                self.spikes.push(id);
+                output[id >> 3] |= 1 << (id & 7);
+            }
         }
         for id in self.active.drain(..) {
             let cell = &mut self.cells[id];
@@ -218,7 +320,7 @@ impl StreamKernel {
         receptors: Vec<usize>,
     ) -> PyResult<Self> {
         let n = params.len();
-        if n == 0 || inputs.len() != n || receptors.is_empty() {
+        if n == 0 || n > u32::MAX as usize || inputs.len() != n || receptors.is_empty() {
             return Err(PyValueError::new_err("need cells, inputs and receptors"));
         }
         let mut external = vec![false; n];
@@ -229,6 +331,7 @@ impl StreamKernel {
             external[id] = true;
         }
         let mut cells = Vec::with_capacity(n);
+        let mut direct_cells = Vec::with_capacity(n);
         let mut outgoing = vec![vec![]; n];
         for (id, (p, edges)) in params.into_iter().zip(inputs).enumerate() {
             let (r, eta, rho, drop, cooldown, tau, g, rise) = p;
@@ -246,6 +349,13 @@ impl StreamKernel {
             {
                 return Err(PyValueError::new_err("invalid cell or input geometry"));
             }
+            let simple = direct(&p, &edges);
+            direct_cells.push(Integrator {
+                threshold: if simple { r } else { 0. },
+                current: 0.,
+                tick: -2,
+                sampled: false,
+            });
             let mut synapses = Vec::with_capacity(edges.len());
             for (port, (src, w, delay, x, m, fixed)) in edges.into_iter().enumerate() {
                 if src >= n
@@ -260,7 +370,12 @@ impl StreamKernel {
                 {
                     return Err(PyValueError::new_err("invalid synapse"));
                 }
-                outgoing[src].push((id, port));
+                outgoing[src].push(Terminal {
+                    amplitude: x as f64 * (w + fixed),
+                    cell: id as u32,
+                    port: port as u16,
+                    delay: if simple { delay as u8 } else { u8::MAX },
+                });
                 synapses.push(Synapse {
                     w,
                     fixed,
@@ -289,6 +404,8 @@ impl StreamKernel {
             cells,
             receptors,
             outgoing,
+            direct: direct_cells,
+            ready: vec![],
             wheel: vec![vec![]; HILLOCK_RING_LEN],
             active: vec![],
             again: vec![],
@@ -316,7 +433,7 @@ impl StreamKernel {
         }
         let mut fork = self.clone();
         for terminals in &mut fork.outgoing {
-            terminals.retain(|entry| !cuts.remove(entry));
+            terminals.retain(|entry| !cuts.remove(&(entry.cell as usize, entry.port as usize)));
         }
         if !cuts.is_empty() {
             return Err(PyValueError::new_err("projection already absent"));
@@ -356,17 +473,36 @@ impl StreamKernel {
         }
         let mut output = vec![0u8; size];
         let mut trace = Vec::with_capacity(extra);
+        for &(id, _) in &ports {
+            self.direct[id].sampled = true;
+        }
         py.allow_threads(|| {
+            // Cache the prefix of each sampled firing-rate series outside the brain.
+            // No trace access changes its state or its future arithmetic.
+            let mut rates: Vec<_> = ports
+                .iter()
+                .map(|&(id, _)| self.cells[id].at(self.tick))
+                .collect();
             let mut rows = output.chunks_exact_mut(stride);
             for frame in x.chunks_exact(width) {
                 for t in 0..period {
                     self.step(if t == 0 { frame } else { &[] }, rows.next().unwrap());
-                    for &(id, port) in &ports {
-                        self.cells[id].trace(self.tick - 1, port, &mut trace);
+                    for (&(id, port), rate) in ports.iter().zip(&mut rates) {
+                        let cell = &self.cells[id];
+                        cell.trace(self.tick - 1, port, &self.direct[id], *rate, &mut trace);
+                        *rate = 0.875 * *rate
+                            + if cell.last_fire == self.tick - 1 {
+                                0.125
+                            } else {
+                                0.
+                            };
                     }
                 }
             }
         });
+        for &(id, _) in &ports {
+            self.direct[id].sampled = false;
+        }
         Ok((PyBytes::new(py, &output), PyBytes::new(py, &trace)))
     }
 }

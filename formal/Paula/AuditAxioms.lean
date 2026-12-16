@@ -66,3 +66,8 @@ import Paula
 #print axioms Paula.Ports.threshold
 #print axioms Paula.Ports.prior_safe
 #print axioms Paula.Ports.prior_counterexample
+#print axioms Paula.Direct.bound
+#print axioms Paula.Direct.exact_range
+#print axioms Paula.Direct.immediate
+#print axioms Paula.Direct.positive
+#print axioms Paula.Direct.rate_prefix
