@@ -44,3 +44,9 @@ For each directional decision, require the stated inequalities in **every** seed
 5. **Competitiveness.** At the primary one-step endpoint (1,0,1) retain all P3a causal, informed, resolution, self-history, hindsight and sign-only observers of its [specified comparison set](POOL_STUDY.md), without a new self-inclusive neural condition. Require strict superiority over each nonprivileged causal comparison, fast, slow, half and competition in every seed. The informed filters, hindsight and continuous readout diagnostics remain separate. The delay question cannot rescue a failed benchmark comparison.
 
 No new access to validation or blind data follows automatically. Failures motivate changing architecture or studying different mechanisms on new development data.
+
+### Pre-run checks added before enrollment
+
+The contraction and binary identities test the calculation under the assumed generator. They cannot validate the generator itself or rule out a sign reversal in a finite realized sample. Independently regenerate the input draws and event law. For gate 5 use shared (1,0,1) only, with separate G and C decisions. Use an absolute tie band of 10⁻¹² for continuous comparisons, exact integer signs for the neural routing contrasts and exact rational comparison for their conditional signs.
+
+For matched total age 20, require the disagreement V and the square-count component of D to agree exactly across (20,0), (4,16) and (1,19). With identical delayed donor F and S, the only changing contribution to D must be 2B times the sum of (F−S) times the difference in observed outcomes between the two payment dates. Check direct currents on witness ports and all selected slots against this identity. It tests the anatomical manipulation on a matched set of historical predictions.
