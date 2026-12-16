@@ -80,3 +80,9 @@ import Paula
 #print axioms Paula.Crosstalk.bits
 #print axioms Paula.Crosstalk.network
 #print axioms Paula.Crosstalk.population
+#print axioms Paula.Burst.shift
+#print axioms Paula.Burst.positive
+#print axioms Paula.Burst.expansion
+#print axioms Paula.Burst.signs
+#print axioms Paula.Burst.learning
+#print axioms Paula.Burst.paired

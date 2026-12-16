@@ -9,3 +9,4 @@ import Paula.Peak
 import Paula.Ports
 import Paula.Direct
 import Paula.Crosstalk
+import Paula.Burst
