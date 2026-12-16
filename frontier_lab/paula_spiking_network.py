@@ -2192,8 +2192,11 @@ class PAULAConnectome:
         self.hillock_ring[:, cur_rslot].zero_()
 
         # 5. Section 5.D: Somatic Model-H update & firing
-        dS = (float(dt) * self.inv_lambda) * (-self.S + I_t)
-        S_pre = torch.clamp(self.S + dS, -1000.0, 1000.0)
+        step = float(dt) * self.inv_lambda
+        # At unit step the previous potential cancels exactly. Computing
+        # S + (I - S) in binary32 can round a subthreshold I up to a spike.
+        integrated = torch.where(step == 1., I_t, self.S + step * (I_t - self.S))
+        S_pre = torch.clamp(integrated, -1000.0, 1000.0)
         dt_fire = float(tick) - self.t_last_fire
         c_f = self.c.to(torch.float32)
         active_th = torch.where(dt_fire <= c_f, self.b, self.r)

@@ -19,6 +19,16 @@ namespace Paula.Equivalence
 
 open Paula
 
+/-- A unit step in Sec. 5.D cancels the old potential before clamping.
+    This is a rational identity. A floating implementation can use the
+    delivered current directly to avoid two rounded subtractions. -/
+theorem tensor_unit_step (P : NeuronParams) (old current : Rat)
+    (h : P.inv_lambda = 1) :
+    clamp (old + P.inv_lambda * (-old + current)) MIN_MEMBRANE_POTENTIAL MAX_MEMBRANE_POTENTIAL =
+    clamp current MIN_MEMBRANE_POTENTIAL MAX_MEMBRANE_POTENTIAL := by
+  have he : old + P.inv_lambda * (-old + current) = current := by grind
+  rw [he]
+
 /-! ## 1. Ring-Buffer & Event-Wheel Equivalence (Python Heap ↔ Rust / PyTorch Rings) -/
 
 /-- General modular slot injectivity: distinct delays in `[0, M - 1]` never collide mod `M`. -/

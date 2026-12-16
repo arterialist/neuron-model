@@ -18,6 +18,7 @@ import Paula
 #print axioms Paula.Consistency.hazard_legacy_mult_negative_weight_inversion
 #print axioms Paula.Consistency.hazard_fast_weight_decay_oscillation
 #print axioms Paula.Equivalence.ring_slot_injective
+#print axioms Paula.Equivalence.tensor_unit_step
 #print axioms Paula.Equivalence.ring_no_premature_pop
 #print axioms Paula.Equivalence.rust_hillock_ring_exact
 #print axioms Paula.Equivalence.rust_event_wheel_exact
