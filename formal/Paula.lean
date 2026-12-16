@@ -5,3 +5,4 @@ import Paula.Connectome
 import Paula.Doublet
 import Paula.Evidence
 import Paula.Prospective
+import Paula.Peak

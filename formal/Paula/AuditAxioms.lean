@@ -53,3 +53,10 @@ import Paula
 #print axioms Paula.Prospective.selected
 #print axioms Paula.Prospective.ordered
 #print axioms Paula.Prospective.protected_read
+#print axioms Paula.Peak.endpoints
+#print axioms Paula.Peak.boundary
+#print axioms Paula.Peak.off_bound
+#print axioms Paula.Peak.selection
+#print axioms Paula.Peak.absorbing
+#print axioms Paula.Peak.maximum
+#print axioms Paula.Peak.counts
