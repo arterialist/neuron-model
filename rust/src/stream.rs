@@ -302,6 +302,28 @@ impl StreamKernel {
         self.clone()
     }
 
+    /// Experimental intervention on an isolated copy. Sever selected axons
+    /// before their next delivery. Dendritic events already in flight remain.
+    fn cut_branch(&self, ports: Vec<Port>) -> PyResult<Self> {
+        let mut cuts = std::collections::HashSet::with_capacity(ports.len());
+        for (id, port) in ports {
+            if id >= self.cells.len()
+                || port >= self.cells[id].synapses.len()
+                || !cuts.insert((id, port))
+            {
+                return Err(PyValueError::new_err("invalid, external or duplicated cut"));
+            }
+        }
+        let mut fork = self.clone();
+        for terminals in &mut fork.outgoing {
+            terminals.retain(|entry| !cuts.remove(entry));
+        }
+        if !cuts.is_empty() {
+            return Err(PyValueError::new_err("projection already absent"));
+        }
+        Ok(fork)
+    }
+
     /// One receptor vector on the first tick of each fixed sampling period.
     /// Zero padding supplies no inputs. Trace selection never changes the dynamics.
     fn run<'py>(

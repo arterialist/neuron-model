@@ -237,6 +237,14 @@ class Stream:
         """Isolated experimental clone including undelivered releases and dendrites."""
         return Stream(self._engine.branch(), self.receptors, self.count)
 
+    def cut_branch(self, ports):
+        """Disconnect (cell, port) entries only on a diagnostic copy.
+
+        Block axonal deliveries starting next tick. Preserve previously
+        delivered potentials in the dendrites and all learning-window bounds.
+        """
+        return Stream(self._engine.cut_branch(list(ports)), self.receptors, self.count)
+
     def run(self, frames, period=1, *, trace=()):
         """Deliver one row per period with no external currents between samples."""
         x = np.ascontiguousarray(frames, dtype=np.float32)
