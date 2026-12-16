@@ -2,6 +2,7 @@ pub mod activity_io;
 pub mod json_loader;
 pub mod processing;
 pub mod sim;
+mod stream;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1104,6 +1105,7 @@ pub fn load_pdat<'py>(
 #[pymodule]
 fn _paula_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustNetworkEngine>()?;
+    m.add_class::<stream::StreamKernel>()?;
     m.add_class::<PactWriter>()?;
     m.add_class::<PactReader>()?;
     m.add_function(wrap_pyfunction!(extract_features_pact, m)?)?;

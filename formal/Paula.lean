@@ -2,3 +2,4 @@ import Paula.Spec
 import Paula.Consistency
 import Paula.Equivalence
 import Paula.Connectome
+import Paula.Doublet

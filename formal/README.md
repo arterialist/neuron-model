@@ -24,3 +24,7 @@ The port comparisons are finite tests. The multi-tick equivalence theorem assume
 In the exact-rational legacy rule the scalar error magnitude applies when the plastic and modulation errors vanish. The general Python legacy rule uses the full vector norm. The Lean connectome consumes pending retrograde events but does not generate new ones. The vanilla tensor port accepts integer dendritic delays from 0 through 63 and axonal delays from 1 to one less than the wheel size. The batched matrix kernel and task-specific circuits need independent checks.
 
 Run `python -m pytest tests/test_event_conformance.py` to exercise malformed traces, delay boundaries and a simultaneous spike and retrograde arrival.
+
+### Local predictive circuit
+
+`Paula/Doublet.lean` proves conditional read attenuation and the compensated moving average for a repeatedly active reward-Hebbian synapse. Run `uv run python formal/verify_streams.py` after building the oracle. The additional fixture checks all five cells over 154 ticks, including real delays, two releases on the same synapse, a zero-information teaching axon and inhibition at the output. It checks both Rust ports, Python and the vanilla tensor connectome. See [the circuit notes](../neuron/streams/README.md) for the numerical domain, assumptions and counterexamples.

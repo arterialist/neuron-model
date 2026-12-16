@@ -1,0 +1,119 @@
+"""Compare a complete predictive circuit to the rational Lean oracle on four ports."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from neuron.streams.graph import Graph
+from neuron.streams.prediction import doublets
+
+FIELDS = "S O t_last_fire F_avg r b t_ref M0 M1 w0 w1".split()
+
+
+def fixture():
+    g = Graph()
+    cue, y = g.sensors("receptors", 2)
+    doublets(g, "prediction", [[cue]], [y], bins=1, lag=7, rho=16/31)
+    t = np.arange(154)
+    x = np.column_stack(((t % 9 == 0) & (t < 153), (t % 9 == 7) & ((t < 90) | (t >= 135))))
+    return g, x.astype(np.float32)
+
+
+def reference(g, x, native):
+    ref = g.reference(native=native)
+    neurons = ref.network.network.neurons
+    engine = ref.network._rust_engine
+    rows = []
+    for frame in x:
+        ref.step(frame)
+        if native:
+            row = [[engine.get_s(i), engine.get_o(i), engine.get_t_last_fire(i), engine.get_f_avg(i),
+                    engine.get_r(i), engine.get_b(i), engine.get_t_ref(i), *engine.get_m_vec(i),
+                    engine.get_ui_info(i, 0), engine.get_ui_info(i, 1)] for i in range(len(g.cells))]
+        else:
+            row = [[n.S, n.O, n.t_last_fire, n.F_avg, n.r, n.b, n.t_ref, *n.M_vector,
+                    n.postsynaptic_points[0].u_i.info, n.postsynaptic_points[1].u_i.info]
+                   for n in neurons.values()]
+        rows.append(row)
+    return np.asarray(rows)
+
+
+def sparse(g, x):
+    n = len(g.cells)
+    ports = [(i, 0) for i in range(n)] + [(i, 1) for i in range(2, n)]
+    result = g.compile().run(x, trace=ports)
+    t = result.trace
+    w1 = np.zeros((len(x), n))
+    w1[:, 2:] = t[:, n:, 8]
+    np.testing.assert_array_equal(result.spikes(), t[:, :n, 1])
+    return np.concatenate((t[:, :n, [0, 1, 2, 3, 4, 4, 5, 6, 7, 8]], w1[:, :, None]), axis=2)
+
+
+def tensor(g, x):
+    import torch
+    from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
+
+    def params(c):
+        return PAULASpikingConfig(
+            delta_decay=1., beta_avg=0.875, eta_post=c.eta, weight_decay_tau=0., rh_decay=c.rho,
+            nm_plasticity_kappa=1., c=1, lambda_param=1., p=1., r_base=c.threshold, b_base=c.threshold,
+            gamma=(0., 0.), w_r=(0., -c.teaching_drop), w_b=(0., -c.teaching_drop),
+            w_tref=(0., 0.), w_min=0. if c.eta else -100., w_max=1. if c.eta else 100.,
+            plasticity_mode="reward_hebb", metaplastic_consolidation=False, max_delay=8,
+        )
+
+    net = PAULAConnectome([(str(i), 1, params(c)) for i, c in enumerate(g.cells)],
+                          max_syns=2, wheel_size=16, device=torch.device("cpu"))
+    net.set_tref_bounds(2., 2.)
+    net.reset_vanilla_state()
+    net.t_last_fire.fill_(-1_000_000.)
+    for i in g.receptors:
+        for s in (0, 1):
+            net.add_synapse(i, s, distance_to_hillock=0, u_info=float(s == 0), u_adapt=(1., 1.))
+    terminals = {}
+    for i, contacts in enumerate(g.inputs):
+        for s, e in enumerate(contacts):
+            net.add_synapse(i, s, distance_to_hillock=e.delay, u_info=e.weight,
+                            u_plast=e.fixed, u_adapt=(1., 1.))
+            if e.src not in terminals:
+                net.add_terminal(e.src, 0, u_o_info=e.release, u_o_mod=e.mod, distance_from_hillock=1)
+                terminals[e.src] = (e.release, e.mod)
+            assert terminals[e.src] == (e.release, e.mod)
+            net.add_edge(e.src, 0, i, s, delay=1)
+    rows = []
+    for t, frame in enumerate(x):
+        net.step_tick_vanilla(current_tick=t, ext_spikes=[(i, 0, float(v)) for i, v in enumerate(frame)],
+                              dt=1.0, enable_retrograde=False)
+        rows.append(torch.column_stack((net.S, net.O, net.t_last_fire, net.F_avg, net.r, net.b,
+                                        net.t_ref, net.M_vector, net.u_i_info)).cpu().numpy().copy())
+    return np.stack(rows)
+
+
+def main():
+    oracle = HERE / ".lake/build/bin/paula-oracle"
+    data = json.loads(subprocess.check_output([oracle]))["predictive_doublet"]
+    if any(d["tick"] != tick for tick, row in enumerate(data) for d in row):
+        raise ValueError("invalid oracle tick sequence")
+    target = np.array([[[d[k] for k in FIELDS] for d in row] for row in data])
+    g, x = fixture()
+    assert target.shape == (len(x), len(g.cells), len(FIELDS))
+    assert target[:, -1, 1].sum() > 0 and not target[np.arange(len(x)) % 9 != 3, -1, 1].any()
+    for name, run, tol in [("Python", lambda: reference(g, x, False), 1e-11),
+                           ("NetworkCore", lambda: reference(g, x, True), 1e-11),
+                           ("StreamKernel", lambda: sparse(g, x), 1e-11),
+                           ("PAULAConnectome", lambda: tensor(g, x), 2e-6)]:
+        actual = run()
+        if actual.shape != target.shape or not np.isfinite(actual).all() or not np.isfinite(target).all():
+            raise ValueError((name, actual.shape, target.shape))
+        np.testing.assert_array_equal(actual[:, :, 1:3], target[:, :, 1:3])
+        np.testing.assert_allclose(actual, target, atol=tol, rtol=0)
+        print(f"PASS {name}, {len(x)} ticks, max absolute error {np.max(np.abs(actual-target)):.3g}")
+
+
+if __name__ == "__main__":
+    main()

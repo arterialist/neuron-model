@@ -41,3 +41,7 @@ import Paula
 #print axioms Paula.Connectome.connectome_synaptic_isolation
 #print axioms Paula.Connectome.rust_connectome_event_wheel_exact
 #print axioms Paula.Connectome.connectome_multi_tick_bisimulation
+#print axioms Paula.Doublet.read
+#print axioms Paula.Doublet.repeated_read
+#print axioms Paula.Doublet.compensated
+#print axioms Paula.Doublet.example_pair

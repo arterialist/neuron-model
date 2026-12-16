@@ -5,7 +5,7 @@ import Paula.Connectome
 # Executable Lean 4 Golden Reference Oracle (`Paula.Oracle`)
 
 Compiled directly from the formally verified `Paula.Spec.stepTick` transition function.
-Emits deterministic JSON golden traces (exact rational + IEEE-754 float64) across 4
+Emits deterministic JSON golden traces (exact rational + IEEE-754 float64) across six
 multi-tick scenarios so that Python (`neuron.py`), Rust (`sim.rs`), PyTorch
 (`PAULASpikingLayer`), and any future port can be differentially verified tick-by-tick
 against the exact Lean 4 mathematical specification.
@@ -144,6 +144,48 @@ def traceConnectome (name : String) (cs0 : Paula.Connectome.ConnectomeState)
   let rows := String.intercalate "," (go 0 cs0 traj [])
   s!"\"{name}\":[{rows}]"
 
+/-- Two receptors, a relay with two dendritic delays, one predictive cell and
+    a consumer with delayed inhibition of the teaching pulse. -/
+def makeDoublet : Paula.Connectome.ConnectomeState :=
+  let p := { baseParams .rewardHebb 1 with
+    delta_decay := 1, beta_avg := 7 / 8, eta_post := 0, eta_retro := 0,
+    c := 1, inv_lambda := 1, r_base := 1 / 2, b_base := 1 / 2,
+    gamma0 := 0, gamma1 := 0, w_r0 := 0, w_r1 := 0, w_b0 := 0, w_b1 := 0,
+    w_tref0 := 0, w_tref1 := 0, lower_t_ref := 2, upper_t_ref := 2 }
+  let h := { p with
+    eta_post := 31 / 256, rh_decay := 16 / 31,
+    r_base := 9 / 16, b_base := 9 / 16, w_r1 := -17 / 32, w_b1 := -17 / 32,
+    w_min := 0, w_max := 1 }
+  let sense := initState p 1 0 0 0 0 0
+  let relay := initState p 1 1 0 0 0 6
+  let plastic := initState h 0 0 (1/16) 0 0 0
+  let bank := { plastic with synapses := plastic.synapses.map fun s =>
+    { s with u_adapt0 := 1, u_adapt1 := 1 } }
+  let out := initState p (-2) 1 0 0 8 0
+  let signal : TerminalState := { uo_info := 1, uo_mod0 := 0, uo_mod1 := 0 }
+  { params := [p, p, p, h, p]
+    neurons := [sense, sense, relay, bank, out]
+    terminals := [[signal], [{ signal with uo_info := 0, uo_mod1 := 1 }],
+      [{ signal with uo_mod0 := 1 }], [signal], []]
+    edges := [
+      { src := 0, term_idx := 0, dst := 2, dst_syn := 0, delay := 1 },
+      { src := 0, term_idx := 0, dst := 2, dst_syn := 1, delay := 1 },
+      { src := 2, term_idx := 0, dst := 3, dst_syn := 0, delay := 1 },
+      { src := 1, term_idx := 0, dst := 3, dst_syn := 1, delay := 1 },
+      { src := 0, term_idx := 0, dst := 4, dst_syn := 0, delay := 1 },
+      { src := 3, term_idx := 0, dst := 4, dst_syn := 1, delay := 1 }
+    ]
+    pre_wheel := []
+    retro_wheel := [] }
+
+def doubletInputs : List (List Paula.Connectome.ExtSpike) :=
+  (List.range 154).map fun t =>
+    let spike : Paula.Connectome.ExtSpike :=
+      { neuron_idx := 0, syn_idx := 0, info := 1, mod0 := 0, mod1 := 0 }
+    if t % 9 == 0 && t < 153 then [spike]
+    else if t % 9 == 7 && (t < 90 || t >= 135) then [{ spike with neuron_idx := 1 }]
+    else []
+
 end Paula.Oracle
 
 open Paula.Oracle
@@ -167,4 +209,5 @@ def main : IO Unit := do
     traceScenario "passive_decay_and_uplast" P st0 (makeInputs 20 false)
   let s5 :=
     traceConnectome "connectome_3n_closed_loop" makeConnectome3N (makeConnectomeInputs 30)
-  IO.println ("{" ++ String.intercalate "," [s1, s2, s3, s4, s5] ++ "}")
+  let s6 := traceConnectome "predictive_doublet" makeDoublet doubletInputs
+  IO.println ("{" ++ String.intercalate "," [s1, s2, s3, s4, s5, s6] ++ "}")
