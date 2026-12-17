@@ -14,3 +14,4 @@ import Paula.Association
 import Paula.Pooling
 import Paula.Timing
 import Paula.Instrument
+import Paula.Persistence
