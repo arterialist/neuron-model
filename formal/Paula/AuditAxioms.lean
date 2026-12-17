@@ -296,3 +296,16 @@ import Paula
 #print axioms Paula.Mirror.contracts
 #print axioms Paula.Mirror.equivalent_swaps
 #print axioms Paula.Mirror.facilitate
+#print axioms Paula.Counterfactual.sameChoice
+#print axioms Paula.Counterfactual.noDoubleHit
+#print axioms Paula.Counterfactual.balanced
+#print axioms Paula.Counterfactual.oneEdge
+#print axioms Paula.Counterfactual.exchange
+#print axioms Paula.Counterfactual.spare
+#print axioms Paula.Counterfactual.phase
+#print axioms Paula.Counterfactual.split_after_first
+#print axioms Paula.Counterfactual.threshold
+#print axioms Paula.Counterfactual.single_receipt_difference
+#print axioms Paula.Counterfactual.earliest_read
+#print axioms Paula.Counterfactual.window
+#print axioms Paula.Counterfactual.both
