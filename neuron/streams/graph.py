@@ -24,6 +24,7 @@ class Cell:
     tau: float = 1.0
     gamma: tuple[float, float] = (0.0, 0.0)
     threshold_rise: float = 0.0
+    window_mod: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +50,7 @@ class Graph:
         if name in self.regions or size < 1:
             raise ValueError(f"invalid population {name} of size {size}")
         if not all(math.isfinite(v) and abs(v) <= 1e15 for v in (spec.threshold, spec.eta, spec.rho,
-                spec.teaching_drop, spec.tau, *spec.gamma, spec.threshold_rise)):
+                spec.teaching_drop, spec.tau, *spec.gamma, spec.threshold_rise, spec.window_mod)):
             raise ValueError("nonfinite cell parameter")
         if (spec.threshold <= 0 or spec.tau < 1 or not 1 <= spec.refractory <= 1_000_000 or
                 not isinstance(spec.refractory, int) or spec.eta < 0 or spec.rho < 0 or
@@ -111,8 +112,10 @@ class Graph:
                    p.gamma, p.threshold_rise) for p in self.cells]
         inputs = [[(e.src, e.weight, e.delay, e.release, e.mod, e.fixed) for e in contacts]
                   for contacts in self.inputs]
-        return Stream(StreamKernel(params, inputs, self.receptors),
-                      len(self.receptors), len(self.cells))
+        gains = [p.window_mod for p in self.cells]
+        options = dict(window_mod=gains) if any(gains) else {}
+        kernel = StreamKernel(params, inputs, self.receptors, **options)
+        return Stream(kernel, len(self.receptors), len(self.cells))
 
     def reference(self, *, native=False):
         """Materialize a single original NeuronNetwork, optionally accelerated by NetworkCore."""
@@ -132,7 +135,7 @@ class Graph:
                     lambda_param=spec.tau, p=1.0, r_base=spec.threshold, b_base=spec.threshold,
                     delta_decay=1.0, beta_avg=0.875, gamma=np.array(spec.gamma, dtype=float),
                     w_r=np.array([spec.threshold_rise, -spec.teaching_drop]),
-                    w_b=np.array([spec.threshold_rise, -spec.teaching_drop]), w_tref=np.zeros(2),
+                    w_b=np.array([spec.threshold_rise, -spec.teaching_drop]), w_tref=np.array([spec.window_mod, 0.]),
                     plasticity_mode="reward_hebb", eta_post=spec.eta, rh_decay=spec.rho,
                     nm_plasticity_kappa=1.0, eta_retro=0.0, weight_baseline=0.0,
                     w_min=0.0 if spec.eta else -100.0, w_max=1.0 if spec.eta else 100.0,

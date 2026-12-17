@@ -259,3 +259,17 @@ import Paula
 #print axioms Paula.Contrast.overlap
 #print axioms Paula.Contrast.local_gain
 #print axioms Paula.Contrast.reversal
+#print axioms Paula.Hierarchy.short_window
+#print axioms Paula.Hierarchy.neutral
+#print axioms Paula.Hierarchy.up
+#print axioms Paula.Hierarchy.down
+#print axioms Paula.Hierarchy.override
+#print axioms Paula.Hierarchy.span
+#print axioms Paula.Hierarchy.transfer
+#print axioms Paula.Hierarchy.changeOfQuery
+#print axioms Paula.Hierarchy.total
+#print axioms Paula.Hierarchy.band
+#print axioms Paula.Hierarchy.invisible
+#print axioms Paula.Hierarchy.balanced
+#print axioms Paula.Hierarchy.release
+#print axioms Paula.Hierarchy.selfLag

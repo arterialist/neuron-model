@@ -75,6 +75,7 @@ struct Synapse {
 #[derive(Clone)]
 struct Cell {
     params: Params,
+    window_mod: f64, // sensitivity of t_ref to M0, independent of the threshold
     synapses: Vec<Synapse>,
     arrivals: Vec<usize>,
     m: [f64; 2],
@@ -108,7 +109,7 @@ impl Cell {
         let c = self.params.4 as f64;
         let lo = 2.0 * c;
         let hi = self.synapses.len().max(2) as f64 * c;
-        (hi - (hi - lo) * (rate * c).clamp(0., 1.)).clamp(lo, hi)
+        (hi - (hi - lo) * (rate * c).clamp(0., 1.) + self.window_mod * self.m[0]).clamp(lo, hi)
     }
 
     fn update(&mut self, tick: i64, id: usize, wheel: &mut [Vec<(usize, f64)>]) -> bool {
@@ -314,14 +315,20 @@ impl StreamKernel {
 #[pymethods]
 impl StreamKernel {
     #[new]
+    #[pyo3(signature=(params, inputs, receptors, *, window_mod=None))]
     fn new(
         params: Vec<Params>,
         inputs: Vec<Vec<Contact>>,
         receptors: Vec<usize>,
+        window_mod: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         let n = params.len();
         if n == 0 || n > u32::MAX as usize || inputs.len() != n || receptors.is_empty() {
             return Err(PyValueError::new_err("need cells, inputs and receptors"));
+        }
+        let windows = window_mod.unwrap_or_else(|| vec![0.; n]);
+        if windows.len() != n || windows.iter().any(|w| !w.is_finite() || w.abs() > 1e15) {
+            return Err(PyValueError::new_err("invalid window modulation"));
         }
         let mut external = vec![false; n];
         for &id in &receptors {
@@ -388,6 +395,7 @@ impl StreamKernel {
             }
             cells.push(Cell {
                 params: p,
+                window_mod: windows[id],
                 synapses,
                 arrivals: vec![],
                 m: [0., 0.],
