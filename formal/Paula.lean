@@ -17,3 +17,4 @@ import Paula.Instrument
 import Paula.Persistence
 import Paula.Overlap
 import Paula.Initiative
+import Paula.Interference
