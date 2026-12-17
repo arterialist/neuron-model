@@ -309,3 +309,14 @@ import Paula
 #print axioms Paula.Counterfactual.earliest_read
 #print axioms Paula.Counterfactual.window
 #print axioms Paula.Counterfactual.both
+#print axioms Paula.Glass.age
+#print axioms Paula.Glass.packet
+#print axioms Paula.Glass.write
+#print axioms Paula.Glass.survive
+#print axioms Paula.Glass.lineage
+#print axioms Paula.Glass.absence
+#print axioms Paula.Glass.lifetime
+#print axioms Paula.Glass.coincidence
+#print axioms Paula.Glass.causal
+#print axioms Paula.Glass.crossed
+#print axioms Paula.Glass.equalImages
