@@ -3,11 +3,37 @@ import numpy as np
 import pytest
 
 from frontier_lab.event_prediction.study import digest, write
+from frontier_lab.local_learning import design
 from frontier_lab.local_learning.design import Material
 from frontier_lab.local_learning.run import acquire, sources
 from frontier_lab.local_learning.replay import replay
 from frontier_lab.local_learning.score import classify, kt, stats, teaching, terminal_check, unpack, load
 from neuron.streams.hierarchy import population_code
+
+
+def test_ssc_membership_and_class_coverage():
+    # A class-ordered archive can have valid disjoint IDs and a single held-out class.
+    y = np.repeat(np.arange(35), 3000)
+    with pytest.raises(ValueError, match="train covers only 2/35"):
+        design.class_coverage(y[:5120], 4096, 35)
+    with pytest.raises(ValueError, match="scored covers only 1/2"):
+        design.class_coverage(np.array([0, 1, 0, 1, 0, 1, 1]), 2, 2)
+    a, b = design.ssc_members()
+    assert (len(a), len(b), len(np.unique(np.r_[a, b]))) == (4096, 1024, 5120)
+    assert np.max(a) > 70000 and np.max(b) > 70000
+    np.testing.assert_array_equal(design.ssc_members()[1], b)
+
+
+def test_ssc_gather_has_no_token_dependency(tmp_path, monkeypatch):
+    monkeypatch.setattr(design, "CACHE", tmp_path)
+    monkeypatch.setattr(design, "SSC_ROWS", 5183)
+    x = np.zeros((5183, 50, 140), np.uint8)
+    x[:, 0, :2] = np.arange(len(x), dtype="<u2").view("u1").reshape(-1, 2)
+    np.savez_compressed(tmp_path / design.ARCHIVES["ssc"], X_train=x)
+    data = design.material("forecast", "ssc", 11)
+    assert data.labels is None and data.split == 128 and len(data.rows) == 192
+    assert list(data.manifest["members"]) == ["X_train"]
+    np.testing.assert_array_equal(data.samples, x[data.rows])
 
 
 def test_token_geometry_and_integer_tie():

@@ -9,6 +9,16 @@ Applies to strict PAULA results across the core, interactive reasoning and embod
 * **Embodiment.** An arm-born agent should initiate actions, learn its own body, distinguish self-produced motion from external events, adapt and use its model to choose what to do. A prescribed repertoire, reflex or animation cannot establish this.
 * **Interpretability throughout.** Verify mechanisms with causal interventions. Distinguish observed correlations, diagnostic decodability, retained information and actual use by a neural consumer.
 
+## What counts as progress
+
+Keep the original capability and its strongest failed comparison in view. State which behavior or representation the experimenter supplies and which the agent must acquire. Give the simplest equivalent description of the algorithm even when it runs entirely in PAULA. If a table, fixed schedule or Boolean circuit explains the behavior, count it as a control. Neither moving it inside the graph nor proving it correct establishes a discovery by the learner.
+
+* For deep local learning, return to the same real data and holdouts after diagnosis. Report the effect of learning against the strongest relevant simpler model and against the same network with the proposed mechanism disabled. Synthetic examples may explain a failure. They cannot replace the failed endpoint.
+* For embodiment, preserve the physical difficulty and sensor uncertainty that make the problem interesting. Expose any shortcuts introduced by constrained joints, stereotyped rhythms, appearance or interventions. A body model must generalize to unfamiliar configurations and causally guide what the agent does. An observer identifying the body earns no credit for the agent.
+* Show what PAULA's dynamics contribute. Identify the state that survives between inputs and measure what changes when it is removed. Unit-time threshold logic, address-specific averages and predetermined phases are restricted baselines. Do not count more cells, successful verification, videos or repeated audits as capability gains.
+
+Reviewers should challenge the scientific objective and the cheapest explanation first. If success would leave the original question unanswered, stop expanding the demonstration and return to that question. Preserve the failed evidence.
+
 ## S1. One brain
 
 One agent has one unified PAULA connectome, one global neural clock, one coherent neural state and a fixed graph of anatomical populations. All cognition and learning occur through its neuronal, synaptic and local modulatory dynamics. No external network brokers, phase controllers, state machines, surprise monitors, action selection, planning, externally computed errors, external learned readouts, hidden state edits, memory tables, replay buffers, search or cognitive feedback from diagnostics. A host loop can advance a fixed clock. It cannot decide which operation to perform by examining brain activity. A named region or an equation written in a kernel does not by itself confer compliance.

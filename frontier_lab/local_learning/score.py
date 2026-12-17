@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 
-from .design import CLASSES, CONDITIONS
+from .design import CLASSES, CONDITIONS, WARMUP, class_coverage, ssc_members
 
 
 def load(path):
@@ -222,6 +222,13 @@ def evaluate(out):
         check(hashlib.sha256(subjects).hexdigest() == manifest["subjects_sha256"], "subject IDs")
         if paired:
             check(hashlib.sha256(labels).hexdigest() == manifest["labels_sha256"], "ID hash")
+            coverage = class_coverage(labels, manifest["train"], CLASSES[manifest["name"]])
+            check(coverage == manifest.get("class_counts", coverage), "class count drift")
+        if manifest["name"] == "ssc":
+            train, dev = ssc_members()
+            split = manifest["train"]
+            check(np.isin(rows[:split], train).all() and np.isin(rows[split:], dev).all(),
+                  "SSC membership mismatch, original prefix experiment withdrawn")
         target = sensory(raw, paired)
         check(paired or "labels" not in meta, "labels present in forecast")
     classes = CLASSES[manifest["name"]]
@@ -238,7 +245,7 @@ def evaluate(out):
             view = np.arange(n)
             check((t, n-t) == tuple(manifest[k]*(1 if paired else 50)
                                     for k in ("train", "development")), "split mismatch")
-            use = (view >= t+3) if paired else ((view >= t) & (view % 50 >= 3))
+            use = (view >= t+WARMUP) if paired else ((view >= t) & (view % 50 >= WARMUP))
             mid = (view >= t) & (10 <= view % 50) & (view % 50 < 40)
             receipt = load(path/"receipt.json")
             ensure_files = {"spec.json", "events.npz", "ports.npz", "graph.json.gz"}

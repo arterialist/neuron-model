@@ -1,5 +1,6 @@
-"""Locked development layout. Never open a test member or original outer split."""
+"""Development data only. The original class-ordered SSC prefix is invalid, see README."""
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -14,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CLASSES = dict(shd=20, dvs=11, ssc=35, fashion=10)
 WIDTHS = dict(shd=140, dvs=512, ssc=140, fashion=784)
 TASKS = ("forecast", "associate")
+SSC_ROWS = 75_466
+WARMUP = 3
 CONDITIONS = {
     0: ("base", "raw"),
     1: ("old", "fresh", "cut", "frozen", "shift", "shuffle", "scramble"),
@@ -55,23 +58,73 @@ def _idx(filename, header, width, rows, log):
     return np.frombuffer(buf, np.uint8, rows*width)
 
 
+def ssc_members():
+    """Choose membership before opening any labels. Order varies separately by birth."""
+    ids = np.random.Generator(np.random.PCG64(1221)).permutation(SSC_ROWS)
+    return ids[:4096], ids[4096:5120]
+
+
+def _ssc_samples(z, rows, log):
+    """Gather original training IDs in caller order without expanding the whole cache."""
+    order = np.argsort(rows)
+    ids = rows[order]
+    if not len(ids) or ids[0] < 0 or ids[-1] >= SSC_ROWS or np.any(np.diff(ids) == 0):
+        raise ValueError("invalid SSC rows")
+    tail = (50, WIDTHS["ssc"])
+    samples = np.empty((len(rows), *tail), dtype=np.uint8)
+    h = sha256()
+    with z.open("X_train.npy") as fp:
+        if np.lib.format.read_magic(fp) != (1, 0):
+            raise ValueError("unexpected SSC format")
+        shape, fortran, dtype = np.lib.format.read_array_header_1_0(fp)
+        if shape != (SSC_ROWS, *tail) or fortran or dtype != np.uint8:
+            raise ValueError("unexpected SSC training array")
+        for lo in range(0, SSC_ROWS, 512):
+            hi = min(lo+512, SSC_ROWS)
+            buf = fp.read((hi-lo)*tail[0]*tail[1])
+            h.update(buf)
+            chunk = np.frombuffer(buf, np.uint8).reshape(hi-lo, *tail)
+            i, j = np.searchsorted(ids, (lo, hi))
+            samples[order[i:j]] = chunk[ids[i:j]-lo]
+        if fp.read(1):
+            raise ValueError("unexpected trailing SSC data")
+    log["X_train"] = dict(shape=shape, dtype=str(dtype), rows=SSC_ROWS, sha256=h.hexdigest())
+    return samples
+
+
+def class_coverage(labels, train, classes):
+    """Check the scored rows, not just the set available before warmup."""
+    counts = {}
+    for part, y in (("train", labels[:train]), ("scored", labels[train+WARMUP:])):
+        if y.ndim != 1 or y.dtype.kind not in "iu" or (y < 0).any() or (y >= classes).any():
+            raise ValueError("invalid class IDs")
+        support = np.bincount(y, minlength=classes)
+        if not support.all():
+            raise ValueError(f"{part} covers only {np.count_nonzero(support)}/{classes} classes")
+        counts[part] = support.tolist()
+    return counts
+
+
 def material(task, name, seed):
     if (task not in TASKS or name not in CLASSES or seed not in SEEDS
             or (task == "forecast" and name == "fashion")):
         raise ValueError("unknown development panel")
     log, labels = {}, None
     # Reserve the original validation subjects and official validation members.
-    if name in ("ssc", "fashion"):
+    if name == "fashion":
         n = 5120
         subject = np.full(n, -1, np.int64)
         a = np.arange(4096)
         b = np.arange(4096, n)
-    if name == "fashion":
         x = _idx("train-images-idx3-ubyte", (2051, 60000, 28, 28), 784, n, log).reshape(n, 1, -1)
         labels = _idx("train-labels-idx1-ubyte", (2049, 60000), 1, n, log)
     else:
         with ZipFile(CACHE/ARCHIVES[name]) as z:
-            if name == "shd":
+            if name == "ssc":
+                n = SSC_ROWS
+                subject = np.full(n, -1, np.int64)
+                a, b = ssc_members()
+            elif name == "shd":
                 n = 8156
                 subject = _read(z, "spk_train", n, (), np.int64, log)
                 a = np.flatnonzero(np.isin(subject, (2, 3, 6, 7, 8, 9)))
@@ -82,8 +135,9 @@ def material(task, name, seed):
                 subject = _read(z, "user_train", n, (), np.int64, log)
                 a = np.flatnonzero((1 <= subject) & (subject <= 15))
                 b = np.flatnonzero((16 <= subject) & (subject <= 19))
-            x = _read(z, "X_train", n, (50, WIDTHS[name]),
-                      np.float32 if name == "shd" else np.uint8, log, prefix=name == "ssc")
+            if name != "ssc":
+                x = _read(z, "X_train", n, (50, WIDTHS[name]),
+                          np.float32 if name == "shd" else np.uint8, log)
             if task == "associate":
                 labels = _tokens(z, n, log)
     if task == "forecast":
@@ -96,17 +150,23 @@ def material(task, name, seed):
         raise ValueError("invalid split")
     gen = [np.random.default_rng(s) for s in np.random.SeedSequence([seed, 72]).spawn(2)]
     rows = np.r_[gen[0].permutation(a), gen[1].permutation(b)]
+    extra = {}
     if labels is not None:
         labels = labels[rows].astype(np.int64)
-        if (labels < 0).any() or (labels >= CLASSES[name]).any():
-            raise ValueError("token out of range")
+        extra["class_counts"] = class_coverage(labels, len(a), CLASSES[name])
         labels.flags.writeable = False
-    samples = x[rows]
+    if name == "ssc":
+        extra["membership"] = "SSC training member, PCG64(1221), revision 2"
+        with ZipFile(CACHE/ARCHIVES[name]) as z:
+            samples = _ssc_samples(z, rows, log)
+    else:
+        samples = x[rows]
     samples.flags.writeable = False
     return Material(samples, labels, subject[rows], rows, len(a), dict(
         task=task, name=name, seed=seed, members=log, train=len(a), development=len(b),
         rows_sha256=digest(rows), subjects_sha256=digest(subject[rows]),
-        samples_sha256=digest(samples), labels_sha256=None if labels is None else digest(labels)))
+        samples_sha256=digest(samples), labels_sha256=None if labels is None else digest(labels),
+        **extra))
 
 
 def circuit(task, name, seed, depth, variant):
