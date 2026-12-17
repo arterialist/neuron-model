@@ -1,0 +1,33 @@
+# D1a · Can a later reader use a surviving change?
+
+Secondary mechanism analysis of [D1](PROTOCOL.md), development records only. Specified while the initial direct comparators were running on 17 December 2026 UTC, before any score inspection. Archive this file before analysis. No new selection, training, change to D1 endpoints or access to test data. Use all four birth and order seeds. Any later diagnostic is exploratory.
+
+## Hypotheses and domains
+
+1. When a presynaptic population changes during learning, writing again on the revised pattern necessarily favors it over the original one at a common local contact. A later query need not agree with either. Test whether any lost effect is attributable to contact saturation, destructive cancellation of surviving effects, a poor match to new sensory representations or a current change failing to influence the output. Multiple losses can coexist.
+2. Consider only the one-, two- and three-hidden-layer circuits of D1. Compare **old** against **fresh** at depth one, **old** against **last** at depths two and three. Use no earlier-stage interventions here. The common upstream trajectory is essential. Require exact reproduction of the joint terminal responses and all sampled terminal contacts, no intervening label on supervised queries and no return path from this intervention. Compare the other D1 conditions separately.
+3. For the four supervised corpora, predict a positive average signed current benefit on new queries sharing the induction token, beyond an unrestricted label-shuffle expectation. Also test a benefit in stimulus-specific signed current across **all** queries after centering. For the three unlabeled forecast streams use a separate fixed test of overlap with later discharges. One neuron can help on its own token and harm the system. No current or conductance statistic substitutes for D1 behavior.
+
+## Procedure fixed in advance
+
+For a contact with initial centered value zero and bound 1/2 let `p` and `q` be its signed increments in the two conditions, in units of the actual terminal step. They are in {−1,0,1}. Work with exact integer arithmetic for states and summations. From all old, switch the induction events to new in chronological order. For one exchange the prefix is therefore new, the suffix old. Also perform the opposite ordering. All activity used for the update, apart from terminal weights and readouts, is common to the two conditions. Check this identity. At a changed pair after a payment, the interval between the two clipped levels has width one or two steps. Call this width `w`. For its fixed suffix, include zero in the set of cumulative increments. If the extremes are `m,M` and the absolute bound in steps is `B`, the surviving width `W` is the length of intersection with [−B−m, B−M], zero for a reversed interval. Demand exact equality between the sum of signed surviving exchanges and the measured difference of the two terminal synaptic states at the endpoint. Check both orders. Failure invalidates that analysis.
+
+Report (i) changed pairs among payments, (ii) the fraction ΣW/Σw, (iii) the fraction Σ|net change at each contact|/ΣW and (iv) the signed drive, binary prediction and consumer changes on actual probes. The first loss is due to later clipping, the second to opposite surviving interventions. Give zero mass and undefined ratios explicitly. Also report the fraction of contacts for which a common continuation through this **whole** acquisition has become independent of the starting state. This is a capacity diagnostic. It need not equal the loss on the observed intervals.
+
+### Association
+
+The endpoint is the final training payment. Query the original held-back D1 development examples, excluding the first three for every case. Let `V_ti` be a changed presynaptic bit when re-elicited, `U_ei` the original afferent in a future prompt, `D_tj` the nonzero terminal instruction and `Z_ej` the desired terminal bit under the token code, all signed ±1. Define the useful signed contribution as
+
+$$W_{tji}D_{tj}V_{ti} Z_{ej}U_{ei}.$$
+
+Use the actual ordered contact, including its source address. On the same token this reduces to `W V U`. Report the mean on same-token pairs, normalized by surviving mass with the same pair multiplicities. Compare to the exact conditional expectation if each query identity were a uniform development draw, retaining the number of same-token pairs per induction. Subtract the expected value to remove effects from a common firing preference. Report the difference separately for both exchange orders. Opposite signs between orders disqualify a direction attributed to individual inductions.
+
+For the all-token calculation use the signed expression above and center by subtracting the mean under random permutation of query tokens, holding their empirical frequencies. This mean factors into the product of per-bit and per-axon means. Report the total current change per terminal cell averaged over queries, with and without centering, using actual units. Verify the exact vote and behavioral change on each subsequent query. In addition record fixes, harms and choice changes between two wrong answers. D1 thresholds remain primary.
+
+### Continuous prediction
+
+Compute the same survival statistics on each prefix ending just **before** bin 3 of development recordings 0, 16, 32 and 48, in presentation order. Use the true common input to this bin for the active comparison. Report the signed shift toward its observed binary event, the binary response transitions and aggregate these over the four fixed instants as a limited check. Separately evaluate the change of prospective accuracy on all D1 development bins with the original score masks. Earlier and later payments continue throughout this regime. No class-conditioned statistic is defined.
+
+### Falsification and controls
+
+For a descriptive directional effect demand strictly positive paired change at each of the four seeds under both orderings. Use no event-level significance. Require the direction across all four association corpora to generalize a claim, and list exceptions by depth. Do not infer causality from correlations across layers. Distinguish an accounting identity from a prediction. Only claim that a particular exchange caused a neural or behavioral change on physically executed intervention copies with verified identical replays and measured transmission. Check an exhaustive short signed grid, examples with equal net increment but different survival, the no-change limit and saturation. Give an explicit counterexample to unique attribution. Preserve versions, source hashes, all tables and failures outside the source tree.

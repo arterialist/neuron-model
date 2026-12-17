@@ -273,3 +273,14 @@ import Paula
 #print axioms Paula.Hierarchy.balanced
 #print axioms Paula.Hierarchy.release
 #print axioms Paula.Hierarchy.selfLag
+#print axioms Paula.Survival.extrema
+#print axioms Paula.Survival.bounded
+#print axioms Paula.Survival.ordered
+#print axioms Paula.Survival.prepend
+#print axioms Paula.Survival.interval
+#print axioms Paula.Survival.capacity
+#print axioms Paula.Survival.width_zero
+#print axioms Paula.Survival.monotone
+#print axioms Paula.Survival.erase
+#print axioms Paula.Survival.substitution
+#print axioms Paula.Survival.telescope

@@ -24,3 +24,4 @@ import Paula.BinaryIdentification
 import Paula.TemporalReadout
 import Paula.Contrast
 import Paula.Hierarchy
+import Paula.Survival
