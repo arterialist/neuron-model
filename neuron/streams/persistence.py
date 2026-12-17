@@ -16,7 +16,8 @@ RESPONSE = REPORT+1
 L = 63/1024
 H = 1-(1-L)**COPIES
 CASES = ("intact", "mandatory", "always", "raw", "frozen", "no_counter",
-         "no_teacher", "extra_decay", "tie_high", "inverted")
+         "no_teacher", "extra_decay", "tie_high", "inverted",
+         "rotated", "count", "consecutive", "delayed")
 
 
 @dataclass(frozen=True)
@@ -60,16 +61,21 @@ def _reference(g, sensor, birth, clock, frozen):
     return out
 
 
-def _contrast(g, sensor, prediction):
+def _contrast(g, sensor, prediction, groups, case):
     width = len(sensor)
     up = g.population("unexpected_on", width, Cell(.5))
     down = g.population("unexpected_off", width, Cell(.5))
     again = g.population("repeat_on", width, Cell(1.5))
     absent = g.population("repeat_off", width, Cell(.5))
+    addressed = list(prediction)
+    if case == "rotated":
+        for group in groups:
+            for j, ch in enumerate(group):
+                addressed[ch] = prediction[group[(j+1) % len(group)]]
     for i, y in enumerate(sensor):
         for dst, sign in ((up, 1.), (down, -1.)):
             g.connect(y, dst[i], sign, delay=1)
-            g.connect(prediction[i], dst[i], -sign, delay=PERIOD-3)
+            g.connect(addressed[i], dst[i], 0. if case == "count" else -sign, delay=PERIOD-3)
         # Compare the previous mismatch with the new sensor, independently
         # of whether the reference prediction itself has since changed.
         for src, dst, sign in ((up, again, 1.), (down, absent, -1.)):
@@ -110,7 +116,11 @@ def _group(g, clock, groups, mismatch, repeated, case):
             "raw": (0., 2., 0.), "always": (2., 0., 0.),
             "inverted": (0., 2., -1.), "mandatory": (0., 0., 0.),
         }.get(case, (0., 1., 1.))
-        g.connect(clock, permit[i], base, delay=2)
+        if case == "consecutive":
+            g.connect(event[i], permit[i], 1., delay=PERIOD)
+            prior = 0.
+        else:
+            g.connect(clock, permit[i], base, delay=2)
         g.connect(event[i], permit[i], present)
         g.connect(trust[i], permit[i], prior)
     return permit, tuple(admissions)
@@ -124,7 +134,7 @@ def _transmit(g, sensor, clock, permit, routes, case):
     teach = g.population("instruction", n, Cell(1.5))
     projections = []
     for i, group in enumerate(routes):
-        port = g.connect(permit[group], arrive[i], 1.)
+        port = g.connect(permit[group], arrive[i], 1., delay=PERIOD if case == "delayed" else 0)
         projections.append((arrive[i], port))
         for t in range(FIRST, LAST, 2):
             g.connect(arrive[i], activate[i], 1., delay=t-6)
@@ -182,7 +192,7 @@ def persistence(donors, routes, *, case="intact"):
     g.connect(birth, clock, 1.)
     g.connect(clock, clock, 1., delay=PERIOD-1)
     ref = _reference(g, sensor, birth, clock, case == "frozen")
-    unexpected, repeated = _contrast(g, sensor, ref)
+    unexpected, repeated = _contrast(g, sensor, ref, groups, case)
     permit, admissions = _group(g, clock, groups, unexpected, repeated, case)
     activate, teach, cuts = _transmit(g, sensor, clock, permit, dest, case)
     estimates, teachers = _turnover(g, clock, activate, teach, case)

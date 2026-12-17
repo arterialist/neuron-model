@@ -4,6 +4,7 @@ Use the original Python reference, the original NetworkCore and the
 single-stream executable. Check every tick, cell, wired port and sensory
 input. Unwired padding in the reference has no corresponding stream port.
 """
+import argparse
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -11,7 +12,7 @@ from time import perf_counter
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from neuron.streams.persistence import PERIOD, persistence
+from neuron.streams.persistence import CASES, PERIOD, persistence
 
 
 def check(ok, reason):
@@ -50,9 +51,9 @@ def observe(ref, graph):
     return np.asarray(state), np.asarray(weights)
 
 
-def verify(native):
+def verify(native, case="intact"):
     start = perf_counter()
-    p = persistence((range(4), range(4, 8)), (1, 1, 1, 1, 0, 0, 0, 0))
+    p = persistence((range(4), range(4, 8)), (1, 1, 1, 1, 0, 0, 0, 0), case=case)
     g = p.graph
     engine = g.compile()
     x = tapes()
@@ -110,10 +111,13 @@ def verify(native):
                 previous, weights = expected, after
                 tick += 1
     check(tick == len(x)*PERIOD and tick == engine.tick, "timing coverage")
-    print(dict(native=native, ticks=tick, cells=len(g.cells), ports=len(ports),
+    print(dict(case=case, native=native, ticks=tick, cells=len(g.cells), ports=len(ports),
                peak_error=discrepancy, elapsed=perf_counter()-start), flush=True)
 
 
 if __name__ == "__main__":
-    verify(True)
-    verify(False)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controls", action="store_true", help="also test intervention anatomies")
+    for case in CASES if parser.parse_args().controls else ("intact",):
+        verify(True, case)
+        verify(False, case)

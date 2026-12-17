@@ -150,6 +150,8 @@ def test_instruct_and_read(case):
     x = np.random.default_rng(983).integers(2, size=(77, p.width))
     z = PersistenceStream(p).run(x, trace=address(p))
     permit = clock(p, z, "permission")[:, 4, p.routes]
+    if case == "delayed":
+        permit = np.vstack([np.zeros_like(permit[:1]), permit[:-1]])
     releases = clock(p, z, "release")
     assert releases[:, LAST:LAST+2].all()
     assert (releases[:, FIRST:LAST] == permit[:, None]).all()
