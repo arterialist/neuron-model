@@ -52,11 +52,14 @@ def observe(ref, graph):
 
 
 def verify(native, case="intact"):
-    start = perf_counter()
     p = persistence((range(4), range(4, 8)), (1, 1, 1, 1, 0, 0, 0, 0), case=case)
-    g = p.graph
+    verify_graph(p.graph, tapes(), native, case)
+
+
+def verify_graph(g, x, native, case):
+    """Compare full traces for one static graph and a frames × ticks × inputs tape."""
+    start = perf_counter()
     engine = g.compile()
-    x = tapes()
     ref = g.reference(native=native)
     ports = [(i, p) for i, row in enumerate(g.inputs) for p in range(max(1, len(row)))]
     soma = [k for k, (_, p) in enumerate(ports) if p == 0]
@@ -110,7 +113,7 @@ def verify(native, case="intact"):
                 check((delta[info == 0] == 0.).all(), "change on absent information")
                 previous, weights = expected, after
                 tick += 1
-    check(tick == len(x)*PERIOD and tick == engine.tick, "timing coverage")
+    check(tick == len(x)*x.shape[1] and tick == engine.tick, "timing coverage")
     print(dict(case=case, native=native, ticks=tick, cells=len(g.cells), ports=len(ports),
                peak_error=discrepancy, elapsed=perf_counter()-start), flush=True)
 
