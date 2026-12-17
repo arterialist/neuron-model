@@ -231,3 +231,15 @@ import Paula
 #print axioms Paula.BinaryIdentification.early
 #print axioms Paula.BinaryIdentification.peak
 #print axioms Paula.BinaryIdentification.monotone_envelope
+#print axioms Paula.TemporalReadout.capacity
+#print axioms Paula.TemporalReadout.span
+#print axioms Paula.TemporalReadout.two
+#print axioms Paula.TemporalReadout.four
+#print axioms Paula.TemporalReadout.exactCount
+#print axioms Paula.TemporalReadout.anyDepletion
+#print axioms Paula.TemporalReadout.diagnose
+#print axioms Paula.TemporalReadout.arrival
+#print axioms Paula.TemporalReadout.disperse
+#print axioms Paula.TemporalReadout.credit
+#print axioms Paula.TemporalReadout.silent
+#print axioms Paula.TemporalReadout.erase
