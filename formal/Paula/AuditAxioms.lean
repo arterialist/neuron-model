@@ -284,3 +284,15 @@ import Paula
 #print axioms Paula.Survival.erase
 #print axioms Paula.Survival.substitution
 #print axioms Paula.Survival.telescope
+#print axioms Paula.Mirror.timing
+#print axioms Paula.Mirror.latent_time
+#print axioms Paula.Mirror.opposed
+#print axioms Paula.Mirror.unique
+#print axioms Paula.Mirror.majority
+#print axioms Paula.Mirror.first
+#print axioms Paula.Mirror.loss
+#print axioms Paula.Mirror.recovery
+#print axioms Paula.Mirror.sharp
+#print axioms Paula.Mirror.contracts
+#print axioms Paula.Mirror.equivalent_swaps
+#print axioms Paula.Mirror.facilitate
