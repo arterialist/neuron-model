@@ -4,11 +4,11 @@ from itertools import product
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction import pool_study as study
-from frontier_lab.event_prediction.pool_observers import (
+from benchmarks.event_prediction import pool_study as study
+from benchmarks.event_prediction.pool_observers import (
     access, decomposition, past_estimators, posterior,
 )
-from frontier_lab.event_prediction.pool_record import capture, digest, keep_anatomy, restore
+from benchmarks.event_prediction.pool_record import capture, digest, keep_anatomy, restore
 from neuron.streams.pooling import pooling
 
 
@@ -135,7 +135,7 @@ def test_tiny_posterior_can_recover_after_almost_certain_initial_run():
 
 
 def test_calibration_decile_edges_and_open_conditional_support():
-    from frontier_lab.event_prediction.pool_score import deciles
+    from benchmarks.event_prediction.pool_score import deciles
     edges = np.array([0., .1, .5, np.nextafter(.9, 0), .9, 1.])
     np.testing.assert_array_equal(deciles(edges), [0, 1, 5, 8, 9, 9])
     for bit, group in ((0, 1), (1, 8)):

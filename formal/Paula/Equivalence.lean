@@ -8,7 +8,7 @@ This module proves mathematical equivalence (and exact divergence counterexample
 between the canonical PAULA Lean 4 specification (`Paula.Spec`) and:
 1. **Ring-Buffer / Event-Wheel Propagation** (shared by Rust `sim.rs` & PyTorch `PAULASpikingLayer`)
 2. **Rust SoA Port** (`neuron-model/rust/src/sim.rs`)
-3. **PyTorch Vectorized Port** (`neuron-model/frontier_lab/paula_spiking_network.py`)
+3. **PyTorch Vectorized Port** (`neuron-model/benchmarks/paula_spiking_network.py`)
 4. **Generic Port Conformance Bisimulation Contract** (`PortContract`) — proving that
    ANY future PyTorch, Rust, C++, JAX, or hardware port whose single-tick transition
    matches `Paula.stepTick` is mathematically equivalent to `Paula.runTicks` across

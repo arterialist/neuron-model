@@ -3,7 +3,7 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.burst_study import (
+from benchmarks.event_prediction.burst_study import (
     CONTROLS, SCALE, T, exact, observe, rectangle, record, reference, reverse, setup,
 )
 

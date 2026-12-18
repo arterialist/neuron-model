@@ -98,12 +98,12 @@ neuron/_paula_rust*.dylib
 !/snn_classification_realtime/foveation/recovered_snn_debug_tools/scripts/progress.py
 !/snn_classification_realtime/foveation/recovered_snn_debug_tools/scripts/README.md
 
-# Frontier lab artifacts, cached tensors, and locally compiled Rust kernels
-frontier_lab/results/
-frontier_lab/cache/
-frontier_lab/**/*.dylib
-frontier_lab/**/*.so
-frontier_lab/**/*.dll
+# Benchmark artifacts, cached tensors, and locally compiled Rust kernels
+benchmarks/results/
+benchmarks/cache/
+benchmarks/**/*.dylib
+benchmarks/**/*.so
+benchmarks/**/*.dll
 
 # Formal verification & mechanistic interpretability
 formal/.lake/

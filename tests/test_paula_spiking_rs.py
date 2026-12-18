@@ -6,7 +6,7 @@ import time
 import numpy as np
 import torch
 
-from frontier_lab.paula_spiking_rs.bridge import (
+from benchmarks.paula_spiking_rs.bridge import (
     rust_available,
     rust_forward_sequence,
     rust_sparse_drive,

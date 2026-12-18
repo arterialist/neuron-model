@@ -5,7 +5,7 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction import (
+from benchmarks.event_prediction import (
     persistence_audit as audit, persistence_challenge as challenge, persistence_observers as obs,
     persistence_record as log, persistence_wiring as wiring, persistence_world as world,
 )
@@ -228,7 +228,7 @@ def test_selector_exhaustive_payments():
                 assert 64*v[t, j] == best*f[t, j]+(4-best)*s[t, j]
 
 def test_provenance_anti_mixup(tmp_path):
-    from frontier_lab.event_prediction import persistence_study as study
+    from benchmarks.event_prediction import persistence_study as study
     from copy import deepcopy
     label = "910-always"
     resource = dict(wall=1, cpu=1, maxrss=100, rss_unit="bytes")
@@ -261,7 +261,7 @@ def test_provenance_anti_mixup(tmp_path):
 
 def test_generated_events_not_exposed_via_sensors(monkeypatch):
     import inspect
-    from frontier_lab.event_prediction import persistence_study as study
+    from benchmarks.event_prediction import persistence_study as study
     assert list(inspect.signature(log.capture).parameters) == ["p", "x", "twin"]
     assert len(list(study.order())) == 8*len(wiring.CONDITIONS)+1
     assert len(study.challenge_keys()) == 240
@@ -333,7 +333,7 @@ def test_no_delivery_is_a_measurement():
     eq(d["cut5_forecast"], d["cut6_forecast"])
 
 def test_gates_distinguish_losses_ties_and_empty_subgroups():
-    from frontier_lab.event_prediction import persistence_score as score
+    from benchmarks.event_prediction import persistence_score as score
     from copy import deepcopy
     seed = 913
     labels = (*wiring.CONDITIONS, "share", "hindsight", "same_grid", "same_continuous",
@@ -387,7 +387,7 @@ def test_gates_distinguish_losses_ties_and_empty_subgroups():
 
 
 def test_no_restart_at_scoring_boundary():
-    from frontier_lab.event_prediction import persistence_measures as m
+    from benchmarks.event_prediction import persistence_measures as m
     x = np.random.default_rng(962).integers(2, size=(world.LENGTH, 4))
     admitted = x[:, ::-1].astype(bool)
     w = obs.variable(x, admitted)
@@ -399,7 +399,7 @@ def test_no_restart_at_scoring_boundary():
         m.covariance(x, w, admitted)
 
 def test_input_binding_not_just_duplicate_reproduction(monkeypatch, tmp_path):
-    from frontier_lab.event_prediction import persistence_study as study
+    from benchmarks.event_prediction import persistence_study as study
     def independent(h, j, shift, prefix):
         return np.random.default_rng([988, h, j, shift, prefix]).integers(2, size=(37, 8),
                                                                        dtype=np.uint8)

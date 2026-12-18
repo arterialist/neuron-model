@@ -37,9 +37,9 @@ import torch
 import torch.nn.functional as F
 from scipy import stats
 
-from frontier_lab.data_loaders import load_shd
-from frontier_lab.exp20b_ssc35_and_unified_cl import _make_cl_net
-from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+from benchmarks.data_loaders import load_shd
+from benchmarks.exp20b_ssc35_and_unified_cl import _make_cl_net
+from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 from src.models import BackpropRecurrentSNN, set_thread_caps
 
 WIDTHS = [128, 256, 384]

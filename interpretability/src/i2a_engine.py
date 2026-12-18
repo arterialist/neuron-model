@@ -26,9 +26,9 @@ NEURON_MODEL_ROOT = Path(__file__).resolve().parents[2]
 if str(NEURON_MODEL_ROOT) not in sys.path:
     sys.path.insert(0, str(NEURON_MODEL_ROOT))
 
-from frontier_lab.data_loaders import load_nmnist, load_shd  # noqa: E402
-from frontier_lab.exp20b_ssc35_and_unified_cl import _make_cl_net  # noqa: E402
-from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig, PAULASpikingNetwork  # noqa: E402
+from benchmarks.data_loaders import load_nmnist, load_shd  # noqa: E402
+from benchmarks.exp20b_ssc35_and_unified_cl import _make_cl_net  # noqa: E402
+from benchmarks.paula_spiking_network import PAULAConnectome, PAULASpikingConfig, PAULASpikingNetwork  # noqa: E402
 from src.models import BackpropRecurrentSNN, set_thread_caps  # noqa: E402
 
 

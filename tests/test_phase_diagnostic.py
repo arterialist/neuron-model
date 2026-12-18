@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.phase_diagnostic import paired
+from benchmarks.event_prediction.phase_diagnostic import paired
 
 
 @pytest.mark.parametrize("width", (2, 4))

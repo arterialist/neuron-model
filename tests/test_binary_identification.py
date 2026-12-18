@@ -4,7 +4,7 @@ from itertools import product
 
 import pytest
 
-from frontier_lab.event_prediction.binary_identification import (
+from benchmarks.event_prediction.binary_identification import (
     OBSERVE, STIMULUS, Polynomial, affine, certify, difficult_cases, envelope,
     example, hard, lower, quadrants, samples, upper,
 )

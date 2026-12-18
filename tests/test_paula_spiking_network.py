@@ -1,4 +1,4 @@
-"""Fidelity and invariant unit tests for frontier_lab/paula_spiking_network.py."""
+"""Fidelity and invariant unit tests for benchmarks/paula_spiking_network.py."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ def test_vanilla_paula_matches_reference_neuron(monkeypatch):
     torch = pytest.importorskip("torch")
     monkeypatch.setenv("PAULA_DISABLE_RUST", "1")
     from neuron.neuron import Neuron, NeuronParameters
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
     rng = np.random.default_rng(123)
     in_dim, out_dim = 3, 2
@@ -120,7 +120,7 @@ def test_vanilla_paula_matches_reference_neuron(monkeypatch):
 def test_plastic_delays_align_coincidence():
     """Local delay plasticity shifts d(v, H) so offset spikes converge at hillock and raise peak S."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
     cfg = PAULASpikingConfig(
         delta_decay=0.95,
@@ -169,7 +169,7 @@ def test_plastic_delays_align_coincidence():
 def test_retrograde_credit_trains_hidden_layer():
     """Both aligned_retro and symmetric_retro train hidden PAULA layer to solve Temporal XOR >= 90%."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     T = 26
     # 4 patterns with IDENTICAL total spike counts (each channel fires once): only timing encodes class!
@@ -234,7 +234,7 @@ def test_retrograde_credit_trains_hidden_layer():
 def test_ei_shunting_homeostasis_and_metaplasticity():
     """Verify homeostatic r, E-I shunting + gain invariance, and u_i.plast consolidation."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
     rng = np.random.default_rng(5)
     X_base = torch.from_numpy((rng.random((12, 24, 20)) < 0.2).astype(np.float32))
@@ -299,7 +299,7 @@ def test_ei_shunting_homeostasis_and_metaplasticity():
 def test_predictive_substrate_reduces_surprise_and_completes():
     """Verify readout-free label-free PAULAPredictiveSubstrate reduces surprise & completes sequences."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULAPredictiveSubstrate
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULAPredictiveSubstrate
 
     rng = np.random.default_rng(31)
     # Build two repeating sequential spike motifs over T=24, C=6 (zero labels used!)
@@ -360,7 +360,7 @@ def test_predictive_substrate_reduces_surprise_and_completes():
 def test_centered_diff_delay_and_deep_direct_retro():
     """Verify centered_diff delay learning converges & direct_retro trains 2-hidden Temporal XOR."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer, PAULASpikingNetwork
 
     # 1. Centered-diff delay convergence: align a 2-channel coincidence separated by 7 ticks
     cfg_d = PAULASpikingConfig(
@@ -451,7 +451,7 @@ def test_centered_diff_delay_and_deep_direct_retro():
 def test_cil_local_margin_reduces_forgetting():
     """Verify cil_mode + ro_norm_homeostasis + u_i.plast retains early tasks in 4-task (8-class) CIL."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     T, C = 24, 16
     # 8 classes sharing overlapping input band & high background interference (mirrors real SHD overlap)
@@ -521,7 +521,7 @@ def test_cil_local_margin_reduces_forgetting():
 def test_deep_hierarchical_and_crossmodal_alerm_substrates():
     """Verify DeepPAULAPredictiveSubstrate & CrossModalPAULASubstrate work 100% label-free."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import CrossModalPAULASubstrate, DeepPAULAPredictiveSubstrate
+    from benchmarks.paula_spiking_network import CrossModalPAULASubstrate, DeepPAULAPredictiveSubstrate
 
     T, Ca, Cv = 24, 6, 8
     motifs_a, motifs_v = [], []
@@ -563,7 +563,7 @@ def test_deep_hierarchical_and_crossmodal_alerm_substrates():
 def test_multibranch_nmda_dendrites_and_surprise_gating():
     """Verify multi-branch NMDA plateau dendrites + Rust sparse drive + surprise-gated branch allocation."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     # Nonlinear XOR-like temporal channel-pair coincidence task where branch plateau helps
     rng = np.random.default_rng(71)
@@ -634,7 +634,7 @@ def test_multibranch_nmda_dendrites_and_surprise_gating():
 def test_online_ei_decorrelator_and_drift_free_cil():
     """Verify OnlineEIDecorrelator suppresses off-diagonal correlation (0% labels) and cil_drift_free shields Task 0."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import (
+    from benchmarks.paula_spiking_network import (
         OnlineEIDecorrelator,
         PAULASpikingConfig,
         PAULASpikingNetwork,
@@ -713,7 +713,7 @@ def test_online_ei_decorrelator_and_drift_free_cil():
 def test_balanced_v2_crossmodal_and_cocktail_party():
     """Verify balanced_v2 handles 100x modality scale mismatch & supports congruent visual rescue."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import CrossModalPAULASubstrate
+    from benchmarks.paula_spiking_network import CrossModalPAULASubstrate
 
     T, Ca, Cv = 24, 6, 8
     motifs_a, motifs_v = [], []
@@ -754,7 +754,7 @@ def test_balanced_v2_crossmodal_and_cocktail_party():
 def test_bipolar_nmda_bac_coincidence_and_branch_matched_traces():
     """Verify multi-timescale dendritic_decay_vec + bac_coincidence + LPL aux neuromodulation."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(103)
     T, C = 28, 12
@@ -810,7 +810,7 @@ def test_bipolar_nmda_bac_coincidence_and_branch_matched_traces():
 def test_live_hidden_neuron_consolidation_and_novelty_recruitment():
     """Verify neuron_consolidation + novelty_recruit_bonus retain Task 0 with live hidden plasticity."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(109)
     T, C = 24, 16
@@ -873,7 +873,7 @@ def test_live_hidden_neuron_consolidation_and_novelty_recruitment():
 def test_apical_pc_hierarchical_mmn_and_generative_imagination():
     """Verify DeepPAULAPredictiveSubstrate apical_pc_mode learns transition grammar A->B MMN & recall."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import DeepPAULAPredictiveSubstrate
+    from benchmarks.paula_spiking_network import DeepPAULAPredictiveSubstrate
 
     T1, C = 16, 8
     # 2 orthogonal patterns for slot A/B: grammar is 0->1 and 1->0; oddball is 0->0 and 1->1
@@ -922,7 +922,7 @@ def test_apical_pc_hierarchical_mmn_and_generative_imagination():
 def test_contrastive_lpl_v3_crossmodal_hub():
     """Verify CrossModalPAULASubstrate contrastive_lpl_v3 aligns classes across A/V zero-shot."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import CrossModalPAULASubstrate
+    from benchmarks.paula_spiking_network import CrossModalPAULASubstrate
 
     T, Ca, Cv = 24, 6, 8
     motifs_a, motifs_v = [], []
@@ -958,7 +958,7 @@ def test_contrastive_lpl_v3_crossmodal_hub():
 def test_centered_bac_gain_preservation_and_sensory_jitter():
     """Verify centered_bac preserves zero-apical firing rate and sensory jitter/chan_drop stay finite."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
     rng = np.random.default_rng(141)
     T, C = 30, 14
@@ -1006,7 +1006,7 @@ def test_centered_bac_gain_preservation_and_sensory_jitter():
 def test_homeostatic_decorr_lpl_and_csdp_no_rate_collapse():
     """Verify homeostatic_decorr LPL and pretrain_csdp_unsupervised prevent firing-rate explosion."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(142)
     T, C = 28, 16
@@ -1054,7 +1054,7 @@ def test_homeostatic_decorr_lpl_and_csdp_no_rate_collapse():
 def test_disjoint_assembly_recruitment_cil_shield():
     """Verify neuron_alloc_temp > 0 concentrates plasticity on uncommitted neurons + cil_ro_hid_shield."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     cfg = PAULASpikingConfig(
         lambda_param=6.0,
@@ -1103,7 +1103,7 @@ def test_disjoint_assembly_recruitment_cil_shield():
 def test_symbolic_assembly_paula_substrate_4way_lesions():
     """Verify SymbolicAssemblyPAULASubstrate masters bigram, nonadj, & merge with causal 4-way lesions."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SymbolicAssemblyPAULASubstrate
 
     T1, C = 16, 10
     pats = []
@@ -1167,7 +1167,7 @@ def test_symbolic_assembly_paula_substrate_4way_lesions():
 def test_retro_rms_norm_and_ro_scale_norm():
     """Verify retro_rms_norm + ro_scale_norm eliminate width dilution on wide hidden layers."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(151)
     xb = torch.from_numpy((rng.random((16, 32, 20)) < 0.12).astype(np.float32))
@@ -1204,7 +1204,7 @@ def test_retro_rms_norm_and_ro_scale_norm():
 def test_resonant_subthreshold_sfa_paula():
     """Verify sfa_resonant=True runs with Rust sparse drive + symplectic recovery & trains cleanly."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(152)
     T, C = 32, 14
@@ -1262,7 +1262,7 @@ def test_resonant_subthreshold_sfa_paula():
 def test_zero_data_sleep_replay_consolidation():
     """Verify sleep_replay_consolidation runs with 0 raw data & keeps unseen columns bit-exact."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(153)
     T, C = 20, 12
@@ -1328,7 +1328,7 @@ def test_zero_data_sleep_replay_consolidation():
 def test_symbolic_relational_zero_shot_and_lesions():
     """Verify SymbolicAssemblyPAULASubstrate HDP-LPL & L_rel zero-shot ABA/ABB transfer + slot-0 lesion."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SymbolicAssemblyPAULASubstrate
 
     T1, C = 16, 12
     pats = []
@@ -1401,7 +1401,7 @@ def test_rms_matched_kolen_pollack_alignment():
     """Verify kp_rms_matched=True aligns u_i_retro with u_i_info without weight transport."""
     torch = pytest.importorskip("torch")
     import torch.nn.functional as F
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(161)
     T, C, H, K = 24, 14, 40, 4
@@ -1460,7 +1460,7 @@ def test_rms_matched_kolen_pollack_alignment():
 def test_hlop_paula_orthogonal_subspace_projection():
     """Verify HLOP Sanger extraction produces orthonormal H_sub and suppresses old-task interference."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
     rng = np.random.default_rng(162)
     T, C = 20, 16
@@ -1497,7 +1497,7 @@ def test_hlop_paula_orthogonal_subspace_projection():
 def test_symbolic_recursive_abba_abab_zero_shot():
     """Verify SymbolicAssemblyPAULASubstrate 4-word recursive ABBA vs ABAB zero-shot & slot lesions."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SymbolicAssemblyPAULASubstrate
 
     T1, C = 16, 12
     pats = []
@@ -1545,7 +1545,7 @@ def test_symbolic_recursive_abba_abab_zero_shot():
 def test_online_pfc_surprise_gated_rule_switching():
     """Verify cue-free online surprise-gated PFC rule switching beats rigid un-gated adaptation."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SymbolicAssemblyPAULASubstrate
 
     T1, C = 16, 12
     pats = []
@@ -1592,7 +1592,7 @@ def test_ro_cosine_homeo_and_b1_streaming():
     """Verify ro_cosine_homeo preserves readout column norm, kp_cos ~ 1.0, and B=1 streaming works cleanly."""
     torch = pytest.importorskip("torch")
     import torch.nn.functional as F
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(171)
     T, C, K = 24, 16, 4
@@ -1656,7 +1656,7 @@ def test_ro_cosine_homeo_and_b1_streaming():
 def test_boundary_free_auto_hlop_and_auto_sleep():
     """Verify autonomous task-boundary-free HLOP + Sleep triggers solely from internal surprise (0 external hooks)."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(172)
     T, C = 24, 16
@@ -1743,7 +1743,7 @@ def test_boundary_free_auto_hlop_and_auto_sleep():
 def test_spiking_stage3_wm_nmda_coincidence_and_lesions():
     """Verify 100% spiking Stage-3 circuit produces real {0,1} spikes, 0-shot ABBA/ABAB, and lesion dissociation."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
 
     T1, C = 16, 12
     pats = []
@@ -1801,7 +1801,7 @@ def test_spiking_stage3_wm_nmda_coincidence_and_lesions():
 def test_spiking_pfc_m_stress_rule_switching_no_if_branch():
     """Verify cue-free spiking PFC attractor + continuous M_stress switching outperforms ACC-M_stress lesion."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
 
     T1, C = 16, 12
     pats = []
@@ -1848,7 +1848,7 @@ def test_spiking_pfc_m_stress_rule_switching_no_if_branch():
 def test_calibrated_spiking_stage3_noisy_assemblies_no_abcd_inversion():
     """Verify calibrated_spiking=True resolves ABCD inversion on ~60% noisy assemblies with real {0,1} spikes."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SpikingCognitivePAULACircuit, SymbolicAssemblyPAULASubstrate
 
     T1, C = 16, 16
     pats = []
@@ -1964,8 +1964,8 @@ def test_calibrated_spiking_stage3_noisy_assemblies_no_abcd_inversion():
 def test_multiview_eidecorr_unsupervised_assemblies_zero_labels():
     """Verify multi-view E-I decorrelated unsupervised assembly learning achieves >75% purity across pitch/time shifts."""
     pytest.importorskip("torch")
-    from frontier_lab.exp10c_symbolic_assembly_grammar import _diagnostic_assembly_purity
-    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+    from benchmarks.exp10c_symbolic_assembly_grammar import _diagnostic_assembly_purity
+    from benchmarks.paula_spiking_network import SymbolicAssemblyPAULASubstrate
 
     rng = np.random.default_rng(182)
     T1, C, K = 18, 24, 6
@@ -2021,7 +2021,7 @@ def test_local_synaptic_scaling_homeostasis_anchors_rate():
     """Verify synaptic_scaling_homeo keeps hidden firing rate anchored near f_target under kp_rms_matched."""
     torch = pytest.importorskip("torch")
     import torch.nn.functional as F
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     rng = np.random.default_rng(183)
     T, C, K = 30, 16, 4
@@ -2105,7 +2105,7 @@ def _make_synthetic_sdr_vocab(rng: np.random.Generator, n_items: int = 6, A: int
 def test_spiking_hippocampal_paula_transitive_inference_and_swr_sleep():
     """Verify binary spiking CA3 replay, latency-distance scaling, causal lesions, and 0%-data SWR sleep."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
 
     A, k_asm, N_items = 48, 6, 6
     rng = np.random.default_rng(191)
@@ -2145,7 +2145,7 @@ def test_spiking_hippocampal_paula_transitive_inference_and_swr_sleep():
 def test_spiking_hippocampal_paula_disjoint_bridge_stitching():
     """Verify zero-retraining cross-chain insight after observing a single bridge edge (C -> D)."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
 
     A, k_asm, N_items = 48, 6, 6
     rng = np.random.default_rng(192)
@@ -2206,7 +2206,7 @@ def test_spiking_hippocampal_paula_disjoint_bridge_stitching():
 def test_spiking_hippocampal_paula_2d_tree_desirability_routing():
     """Verify reverse VTE desirability relaxation solves 2D Depth-3 tree reachability and bifurcation routing."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
 
     A, k_asm, N_items = 56, 6, 7
     rng = np.random.default_rng(193)
@@ -2279,7 +2279,7 @@ def test_spiking_hippocampal_paula_2d_tree_desirability_routing():
 def test_spiking_hippocampal_paula_shortest_path_and_tolman_detour():
     """Verify optimal shortest-path routing, Tolman zero-shot detouring, and causal lesions across symmetric orientations."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SpikingHippocampalPAULAGraph, SymbolicAssemblyPAULASubstrate
 
     A, k_asm, N_items = 48, 6, 6
     rng = np.random.default_rng(194)
@@ -2383,7 +2383,7 @@ def test_spiking_hippocampal_paula_shortest_path_and_tolman_detour():
 def test_lcne_boundary_free_variable_task_sizes():
     """Verify Model-H LC-NE spiking novelty neuron + live-weight sleep handle variable task sizes cleanly."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
     T, C = 28, 18
     for split_seed, splits in ((175, [[0], [1, 2, 3], [4, 5]]), (176, [[0, 1, 2, 3], [4], [5]])):
@@ -2459,7 +2459,7 @@ def test_lcne_boundary_free_variable_task_sizes():
 def test_causal_streaming_ei_spiking_stage2_no_topk():
     """Verify strictly causal OnlineEIDecorrelator + spiking E-I Stage-2 emits binary SDRs with >2.5x SNR."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import SymbolicAssemblyPAULASubstrate
+    from benchmarks.paula_spiking_network import SymbolicAssemblyPAULASubstrate
 
     rng = np.random.default_rng(177)
     T, C, K = 24, 18, 6
@@ -2513,7 +2513,7 @@ def test_causal_streaming_ei_spiking_stage2_no_topk():
 def test_pure_paula_hippocampal_circuit_full_suite():
     """Verify PurePAULAHippocampalCircuit passes TI + SWR sleep, Bridge, 2D Tree, Diamond, & 4-way lesions."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PurePAULAHippocampalCircuit
+    from benchmarks.paula_spiking_network import PurePAULAHippocampalCircuit
 
     A, k = 64, 6
 
@@ -2627,7 +2627,7 @@ def test_forensic_purity_static_audit():
     """Verify Single Unified PAULAConnectome Standard and zero Python inter-layer bridges via AST & runtime checks."""
     import ast
     from pathlib import Path
-    from frontier_lab.paula_spiking_network import (
+    from benchmarks.paula_spiking_network import (
         PAULAConnectome,
         PAULASpikingConfig,
         PAULASpikingNetwork,
@@ -2636,7 +2636,7 @@ def test_forensic_purity_static_audit():
         SymbolicAssemblyPAULASubstrate,
     )
 
-    src_path = Path(__file__).resolve().parents[1] / "frontier_lab" / "paula_spiking_network.py"
+    src_path = Path(__file__).resolve().parents[1] / "benchmarks" / "paula_spiking_network.py"
     src = src_path.read_text(encoding="utf-8")
     banned = (
         "sb @ sb.T",
@@ -2750,7 +2750,7 @@ def test_step_tick_vanilla_parity_all_plasticity_modes(monkeypatch):
     torch = pytest.importorskip("torch")
     monkeypatch.setenv("PAULA_DISABLE_RUST", "1")
     from neuron.neuron import Neuron, NeuronParameters
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
     def _run_parity(
         *,
@@ -2904,7 +2904,7 @@ def test_paula_connectome_parity_with_neuron_network_and_rust():
     import neuron._rust_bridge as rb
     from neuron.network import NeuronNetwork
     from neuron.neuron import Neuron, NeuronParameters
-    from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
+    from benchmarks.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
 
     w_init = [[1.5, 0.8], [1.4, 1.0], [1.6, 1.0]]
     uo_info = [4.0, 4.0, 3.5]
@@ -3093,7 +3093,7 @@ def test_paula_connectome_parity_with_neuron_network_and_rust():
 def test_unified_connectome_cortico_hippocampal_and_isolation():
     """Verify fused Cortico-Hippocampal PAULAConnectome runs on one clock with binary spikes & synaptic isolation."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import (
+    from benchmarks.paula_spiking_network import (
         PAULAConnectome,
         PAULASpikingConfig,
         PurePAULAHippocampalCircuit,
@@ -3151,7 +3151,7 @@ def test_unified_connectome_cortico_hippocampal_and_isolation():
 def test_stc_hlop_continuous_htag_projection():
     """Verify continuous Frey-Morris H_tag protects non-contiguous tagged HLOP rows without zeroing untagged rows."""
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
+    from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer
 
     cfg = PAULASpikingConfig(
         hlop_subspace_dim=4,
@@ -3181,7 +3181,7 @@ def test_stc_hlop_continuous_htag_projection():
 def test_dvs_gesture_aedat31_parser_synthetic():
     """Verify _parse_aedat31_bytes decodes AEDAT 3.1 headers, overflow timestamps, and polarity coordinates."""
     import struct
-    from frontier_lab.data_loaders import _parse_aedat31_bytes
+    from benchmarks.data_loaders import _parse_aedat31_bytes
 
     header = b"#!AER-DAT3.1\r\n#Format: RAW\r\n#!-END-HEADER\r\n"
     # Encode 2 polarity events: (x=17, y=42, p=1, t=123456) and (x=120, y=5, p=0, t=234567) with overflow=1

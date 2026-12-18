@@ -22,8 +22,8 @@ NEURON_MODEL_ROOT = Path(os.environ.get("NEURON_MODEL_ROOT", str(Path(__file__).
 if str(NEURON_MODEL_ROOT) not in sys.path:
     sys.path.insert(0, str(NEURON_MODEL_ROOT))
 
-from frontier_lab.data_loaders import load_shd  # noqa: E402
-from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer, PAULASpikingNetwork  # noqa: E402
+from benchmarks.data_loaders import load_shd  # noqa: E402
+from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingLayer, PAULASpikingNetwork  # noqa: E402
 
 
 def set_thread_caps() -> None:

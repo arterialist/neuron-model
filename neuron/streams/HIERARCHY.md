@@ -12,7 +12,7 @@ The question cuts across conditioning, prediction, transfer and continual learni
 2. **Accessibility.** Does the pattern still drive the neurons that learned it? Measuring drift as an average distance, a linear probe or a participation ratio ignores which particular contacts read the changes.
 3. **Depth.** Does another plastic processing stage improve generalization after accounting for parameter count, time, memory, activity and shallower alternatives? A deep network might beat every lesion of itself and still lose to a shallower one.
 
-The motivating [PAULA work](https://github.com/arterialist/neuron-model/tree/f609621/frontier_lab) spans temporal perception, interference and compositional memory. The older depth screens changed anatomical widths, feature access and type of supervision. Some used recording-wide normalization and learned readouts outside the spike graph. Treat those results as questions for a new experiment. The mechanism below makes no claim of a benchmark improvement.
+The motivating [PAULA work](https://github.com/arterialist/neuron-model/tree/f609621/benchmarks) spans temporal perception, interference and compositional memory. The older depth screens changed anatomical widths, feature access and type of supervision. Some used recording-wide normalization and learned readouts outside the spike graph. Treat those results as questions for a new experiment. The mechanism below makes no claim of a benchmark improvement.
 
 ## Biological evidence and nearby models
 

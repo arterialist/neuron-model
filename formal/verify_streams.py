@@ -81,7 +81,7 @@ def sparse(g, x):
 
 def tensor(g, x):
     import torch
-    from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
+    from benchmarks.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
 
     delay = max(8, max(e.delay for inputs in g.inputs for e in inputs))
 

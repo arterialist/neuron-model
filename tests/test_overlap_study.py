@@ -5,12 +5,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.overlap_certificate import audit, past_sum
-from frontier_lab.event_prediction.overlap_probes import CASES, HORIZONS, Probe, lives
-from frontier_lab.event_prediction.overlap_record import initial, interventions, observe
-from frontier_lab.event_prediction.overlap_score import (aggregate, cycle_bounds, polynomial_risk,
+from benchmarks.event_prediction.overlap_certificate import audit, past_sum
+from benchmarks.event_prediction.overlap_probes import CASES, HORIZONS, Probe, lives
+from benchmarks.event_prediction.overlap_record import initial, interventions, observe
+from benchmarks.event_prediction.overlap_score import (aggregate, cycle_bounds, polynomial_risk,
                                                         quantize, spectrum, tower_bounds)
-from frontier_lab.event_prediction.overlap_study import load, run
+from benchmarks.event_prediction.overlap_study import load, run
 from neuron.streams.overlap import PERIOD
 
 
@@ -45,7 +45,7 @@ def test_broken_traces():
     # Single actual continuation to simplify deliberate trajectory corruption.
     p = Probe(p.key, p.code, p.h, p.levels, p.case, p.paid, (p.query[0],))
     x = x[:p.end+1]
-    from frontier_lab.event_prediction.overlap_certificate import selected
+    from benchmarks.event_prediction.overlap_certificate import selected
     frames = np.column_stack((x, np.arange(len(x)) == 0))
     obs = start.branch().run(frames, PERIOD, trace=selected(brain))
     packed = obs.packed.reshape(len(x), PERIOD, -1)
@@ -70,7 +70,7 @@ def test_broken_traces():
 
 def test_alternative_prefix_and_cut():
     for h in HORIZONS:
-        from frontier_lab.event_prediction.overlap_certificate import selected
+        from benchmarks.event_prediction.overlap_certificate import selected
         p = Probe(("electrical",), "B", h, 16, "intact", ((3, 1),)*7, (3,))
         a, fresh, _, _ = initial(p.params)
         x = p.tape()
@@ -143,7 +143,7 @@ def test_malformed_shifted_rejected_before_conversion_and_on_audit():
 @pytest.mark.parametrize("count", [1, 5])
 def test_acquisition_loss_preserves_first_failure(tmp_path, monkeypatch, count):
     import json
-    from frontier_lab.event_prediction import overlap_record as rc
+    from benchmarks.event_prediction import overlap_record as rc
     observe_once = rc.audit
     remaining = count
 
@@ -169,8 +169,8 @@ def test_acquisition_loss_preserves_first_failure(tmp_path, monkeypatch, count):
 
 def test_midcut_and_replay_failure_retains_evidence(tmp_path, monkeypatch):
     import json
-    from frontier_lab.event_prediction import overlap_record as rc
-    from frontier_lab.event_prediction import overlap_study as runner
+    from benchmarks.event_prediction import overlap_record as rc
+    from benchmarks.event_prediction import overlap_study as runner
     root = tmp_path/"record"
     run(root, experiments=experiments)
     original = {p: p.read_bytes() for p in root.iterdir()}

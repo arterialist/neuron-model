@@ -4,12 +4,12 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction import age_study as study
-from frontier_lab.event_prediction.age_score import (
+from benchmarks.event_prediction import age_study as study
+from benchmarks.event_prediction.age_score import (
     UNITS, attenuation, check_timing, metrics, origin_masks, paid, signs,
 )
-from frontier_lab.event_prediction.pool_audit import groups, prior
-from frontier_lab.event_prediction.pool_record import capture, restore
+from benchmarks.event_prediction.pool_audit import groups, prior
+from benchmarks.event_prediction.pool_record import capture, restore
 from neuron.streams.pooling import GATE, PERIOD, PoolStream, pooling
 
 
@@ -122,7 +122,7 @@ def test_exact_timing_signs_and_known_origin_masks():
 
 
 def test_specificity_comparison_rejects_exact_ties_near_float_boundaries():
-    from frontier_lab.event_prediction.age_score import exact
+    from benchmarks.event_prediction.age_score import exact
     n = 90112
     a = np.zeros(n, np.int64)
     ones = np.ones(n, np.int64)

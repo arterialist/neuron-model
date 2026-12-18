@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.window_study import (
+from benchmarks.event_prediction.window_study import (
     TICK, changed_rate, crossing_reference, fixture, observe, references, metrics,
 )
 

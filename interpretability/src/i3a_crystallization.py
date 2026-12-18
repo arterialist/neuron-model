@@ -26,8 +26,8 @@ for _p in (str(NEURON_MODEL_ROOT), str(INTERP_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from frontier_lab.exp20b_ssc35_and_unified_cl import _make_cl_net  # noqa: E402
-from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork  # noqa: E402
+from benchmarks.exp20b_ssc35_and_unified_cl import _make_cl_net  # noqa: E402
+from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork  # noqa: E402
 from src.i2a_engine import (  # noqa: E402
     UnifiedMultiDomainEvaluator,
     _per_task_acc,

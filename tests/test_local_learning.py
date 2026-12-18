@@ -2,12 +2,12 @@
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.study import digest, write
-from frontier_lab.local_learning import design
-from frontier_lab.local_learning.design import Material
-from frontier_lab.local_learning.run import acquire, sources
-from frontier_lab.local_learning.replay import replay
-from frontier_lab.local_learning.score import classify, kt, stats, teaching, terminal_check, unpack, load
+from benchmarks.event_prediction.study import digest, write
+from benchmarks.local_learning import design
+from benchmarks.local_learning.design import Material
+from benchmarks.local_learning.run import acquire, sources
+from benchmarks.local_learning.replay import replay
+from benchmarks.local_learning.score import classify, kt, stats, teaching, terminal_check, unpack, load
 from neuron.streams.hierarchy import population_code
 
 
@@ -95,7 +95,7 @@ def test_synthetic_panel_replay_and_false_output(tmp_path, task):
 
 
 def test_span_address_latency_and_sign():
-    from frontier_lab.local_learning.replay import _check_distal
+    from benchmarks.local_learning.replay import _check_distal
     graph = {"inputs": [[], [], [[0, 1, 63, 1, [0., 0.], 0]]]}
     edge = [2, -1, 48, 1, [0., 0.], 0]
     _check_distal(graph, 0, edge, -1, 113)

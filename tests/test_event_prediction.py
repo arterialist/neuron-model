@@ -7,9 +7,9 @@ import json
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.data import Cohort
-from frontier_lab.event_prediction.metrics import comparator, Scores
-from frontier_lab.event_prediction.study import chunks, decode, run_order
+from benchmarks.event_prediction.data import Cohort
+from benchmarks.event_prediction.metrics import comparator, Scores
+from benchmarks.event_prediction.study import chunks, decode, run_order
 from neuron.streams.prediction import TemporalStream
 
 
@@ -61,7 +61,7 @@ def test_order_and_stream_scores(tmp_path):
 def test_member_shape_and_selection():
     import io
     from zipfile import ZipFile
-    from frontier_lab.event_prediction.data import _read
+    from benchmarks.event_prediction.data import _read
     buf = io.BytesIO()
     np.savez(buf, X_train=np.zeros((4, 3), dtype=np.uint8))
     with ZipFile(buf) as z:

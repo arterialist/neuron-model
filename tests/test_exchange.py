@@ -6,7 +6,7 @@ from itertools import product
 import numpy as np
 import pytest
 
-from frontier_lab.local_learning.exchange import (choose, desired, instrument, material,
+from benchmarks.local_learning.exchange import (choose, desired, instrument, material,
                                                    original, terminal_states, timing)
 from neuron.streams.hierarchy import Layout, hierarchy, population_code, presentation
 
@@ -104,10 +104,10 @@ def test_saturation_neutrality_and_erasure():
 
 
 def test_signed_hybrid_and_corrupt_evaluation(tmp_path):
-    from frontier_lab.local_learning.design import Material
-    from frontier_lab.local_learning.run import acquire, sources, write
-    from frontier_lab.local_learning.exchange import experiment
-    from frontier_lab.local_learning.score import load
+    from benchmarks.local_learning.design import Material
+    from benchmarks.local_learning.run import acquire, sources, write
+    from benchmarks.local_learning.exchange import experiment
+    from benchmarks.local_learning.score import load
 
     seed, n, t = 536, 22, 18
     rng = np.random.default_rng(seed)

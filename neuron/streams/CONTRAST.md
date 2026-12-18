@@ -2,7 +2,7 @@
 
 P6 · Mechanism and proposed tests · 17 December 2026 UTC
 
-[PAULA rules](../../RESEARCH_PROTOCOL.md) · [Earlier local comparators](OVERLAP.md) · [Recording contract](../../frontier_lab/event_prediction/STEINMETZ_SPLIT.md)
+[PAULA rules](../../RESEARCH_PROTOCOL.md) · [Earlier local comparators](OVERLAP.md) · [Recording contract](../../benchmarks/event_prediction/STEINMETZ_SPLIT.md)
 
 Imagine a cell that receives a signal and its delayed copy. It learns to predict the next spike. Does it matter whether the comparison with the past occurs on the cue or on the outcome? In the circuit below, both circuits predict future occupancy. Moving the comparison changes which evidence drives the forecast. With outcome subtraction at twice the forecast offset, the interior contrast measures temporal asymmetry. For a cell predicting itself, one delay cancels the entire interior of **every finite binary record** in the outcome contrast. Repeating the experiment with longer records cannot rescue the interior.
 

@@ -4,7 +4,7 @@ from itertools import product
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.saturated import (
+from benchmarks.event_prediction.saturated import (
     attainable, count_word, decision_depth, margin_width, profile, thresholds,
 )
 from neuron.streams.interference import PERIOD, deliver

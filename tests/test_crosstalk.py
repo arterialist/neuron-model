@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.crosstalk import (
+from benchmarks.event_prediction.crosstalk import (
     CHANNELS, GAPS, PERIOD, anatomy, equal, inspect_grades, inspect_pulses, observer,
     probes, random_stream, routing, stimulus, upstream,
 )
@@ -81,8 +81,8 @@ def test_perturbations_and_corrupt_history(case):
 
 @pytest.mark.parametrize("reverse", (False, True))
 def test_endpoint_indexes_subset_of_physical_channels(reverse):
-    from frontier_lab.event_prediction.crosstalk import A, B, FOCI, SIZE, TRACE
-    from frontier_lab.event_prediction.crosstalk_study import endpoint
+    from benchmarks.event_prediction.crosstalk import A, B, FOCI, SIZE, TRACE
+    from benchmarks.event_prediction.crosstalk_study import endpoint
     expected = {"cue": np.zeros((SIZE, CHANNELS), int)}
     channels = list(FOCI[::-1] if reverse else FOCI)
     expected["cue"][:4, channels] = [[B, B], [17, 17], [2, 2], [12, 4]]

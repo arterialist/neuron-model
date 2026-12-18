@@ -400,7 +400,7 @@ def test_fast_episode_and_batch_equivalence_and_hierarchical():
 
 
 def test_rust_cdylib_matches_python_to_machine_precision():
-    from frontier_lab.rust_paula_d import rust_eval_batch, rust_train_epoch
+    from benchmarks.rust_paula_d import rust_eval_batch, rust_train_epoch
 
     rng = np.random.default_rng(2027)
     n_in, n_p, k = 18, 6, 8
@@ -442,7 +442,7 @@ def test_rust_cdylib_matches_python_to_machine_precision():
 
 
 def test_decorrelated_readout_woodbury_and_class_il_order_invariance():
-    from frontier_lab.paula_delay_cortex import PAULADecorrelatedReadout
+    from benchmarks.paula_delay_cortex import PAULADecorrelatedReadout
 
     rng = np.random.default_rng(77)
     D, C, N = 64, 5, 120
@@ -468,7 +468,7 @@ def test_decorrelated_readout_woodbury_and_class_il_order_invariance():
 
 
 def test_paula_delay_cortex_shunting_scale_invariance_and_local_delay_adapt():
-    from frontier_lab.paula_delay_cortex import PAULADelayCortex
+    from benchmarks.paula_delay_cortex import PAULADelayCortex
 
     rng = np.random.default_rng(19)
     X = (rng.random((12, 30, 40)) < 0.25).astype(np.float64) * rng.uniform(0.5, 2.0, size=(12, 30, 40))
@@ -511,7 +511,7 @@ def test_paula_delay_cortex_shunting_scale_invariance_and_local_delay_adapt():
 
 
 def test_paula_d_v2_resonance_sfa_neurobench_and_columnar_order_invariance():
-    from frontier_lab.paula_delay_cortex import (
+    from benchmarks.paula_delay_cortex import (
         ColumnarBlockDecorrelatedReadout,
         PAULADelayCortex,
         PAULADelayCortexV2,
@@ -603,7 +603,7 @@ def test_reliability_gated_rank_fuse_scale_invariance_and_dropout_recovery():
 
 
 def test_autonomous_branch_readout_context_free_reversal_and_lesion():
-    from frontier_lab.paula_delay_cortex import PAULAAutonomousBranchReadout
+    from benchmarks.paula_delay_cortex import PAULAAutonomousBranchReadout
 
     rng = np.random.default_rng(77)
     D, C = 32, 4
@@ -650,7 +650,7 @@ def test_autonomous_branch_readout_context_free_reversal_and_lesion():
 
 
 def test_paula_edelay_local_weight_and_delay_eligibility_reduces_loss():
-    from frontier_lab.paula_delay_cortex import (
+    from benchmarks.paula_delay_cortex import (
         HierarchicalA1A2PAULAD,
         PAULADelayCortexV2,
         PAULAeDelayCortex,
@@ -735,7 +735,7 @@ def test_paula_edelay_local_weight_and_delay_eligibility_reduces_loss():
 def test_paula_cortex_v3_divisive_softwta_scale_invariance_and_learning():
     import pytest
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_cortex_v3 import (
+    from benchmarks.paula_cortex_v3 import (
         PAULAAuditorySTRFCortex,
         PAULADivisiveSoftWTALayer,
         PAULADivisiveVisionCortex,
@@ -803,13 +803,13 @@ def test_paula_cortex_v3_divisive_softwta_scale_invariance_and_learning():
 def test_paula_cortex_v4_multiscale_continual_neurogenesis_and_auditory():
     import pytest
     torch = pytest.importorskip("torch")
-    from frontier_lab.paula_cortex_v4 import (
+    from benchmarks.paula_cortex_v4 import (
         ContinualPAULAKrotovCortex,
         PAULAKrotovAuditorySTRF,
         PAULAMultiScaleKrotovCortex,
         PitchTimeEquivariantPAULAD,
     )
-    from frontier_lab.paula_delay_cortex import ColumnarBlockDecorrelatedReadout
+    from benchmarks.paula_delay_cortex import ColumnarBlockDecorrelatedReadout
 
     rng = np.random.default_rng(42)
 

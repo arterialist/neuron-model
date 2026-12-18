@@ -27,8 +27,8 @@ from src.i2a_engine import (
     pool_nmnist_to_128,
 )
 from src.models import BackpropRecurrentSNN, make_paula_shd_config
-from frontier_lab.exp20b_ssc35_and_unified_cl import _make_cl_net
-from frontier_lab.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
+from benchmarks.exp20b_ssc35_and_unified_cl import _make_cl_net
+from benchmarks.paula_spiking_network import PAULASpikingConfig, PAULASpikingNetwork
 
 
 def test_anti_collapse_one_vs_rest_balanced_accuracy() -> None:

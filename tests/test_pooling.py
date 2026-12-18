@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.pool_audit import groups, observe, oracle
+from benchmarks.event_prediction.pool_audit import groups, observe, oracle
 from neuron.streams.pooling import CASES, PERIOD, PoolStream, currents, pooling
 
 

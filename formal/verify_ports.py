@@ -6,7 +6,7 @@ Runs identical multi-tick trajectories on:
   1. Lean 4 exact rational oracle (`./.lake/build/bin/paula-oracle`)
   2. Pure Python reference (`neuron/neuron.py :: Neuron.tick`)
   3. Compiled Rust SoA port (`neuron/_paula_rust` via `NetworkSimulation`)
-  4. PyTorch vectorized port (`frontier_lab/paula_spiking_network.py :: PAULASpikingLayer.step_tick_vanilla`)
+  4. PyTorch vectorized port (`benchmarks/paula_spiking_network.py :: PAULASpikingLayer.step_tick_vanilla`)
 
 Any future Rust, PyTorch, C++, JAX, or FPGA port can plug into `PORTS` below and be
 checked tick-by-tick against the Lean 4 reference specification.
@@ -35,7 +35,7 @@ torch.set_num_threads(2)
 
 from neuron.network import NeuronNetwork
 from neuron.neuron import Neuron, NeuronParameters
-from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig, PAULASpikingLayer
+from benchmarks.paula_spiking_network import PAULAConnectome, PAULASpikingConfig, PAULASpikingLayer
 
 SCENARIOS = [
     {

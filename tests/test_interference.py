@@ -4,7 +4,7 @@ from itertools import combinations
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.incidence import (
+from benchmarks.event_prediction.incidence import (
     check_redundancy, measurements, paths, recover, schedule,
 )
 from neuron.streams.interference import (

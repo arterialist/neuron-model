@@ -2,10 +2,10 @@
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.peak_study import (
+from benchmarks.event_prediction.peak_study import (
     Counts, CHANNELS, PERIOD, sample, fixture, neural, analyze, surrounding, short_reference,
 )
-from frontier_lab.event_prediction.count_baselines import neighbors
+from benchmarks.event_prediction.count_baselines import neighbors
 
 
 def test_independent_counts_and_splits():

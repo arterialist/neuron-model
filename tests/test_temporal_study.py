@@ -4,11 +4,11 @@ import json
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.incidence import schedule
-from frontier_lab.event_prediction.temporal_design import Life, PAIR, cases, budget
-from frontier_lab.event_prediction.temporal_record import measure, stimulation
-from frontier_lab.event_prediction.temporal_score import invert, score, sample_law, contrast
-from frontier_lab.event_prediction.temporal_study import BUDGET, run, plan
+from benchmarks.event_prediction.incidence import schedule
+from benchmarks.event_prediction.temporal_design import Life, PAIR, cases, budget
+from benchmarks.event_prediction.temporal_record import measure, stimulation
+from benchmarks.event_prediction.temporal_score import invert, score, sample_law, contrast
+from benchmarks.event_prediction.temporal_study import BUDGET, run, plan
 from neuron.streams.temporal_readout import CASES
 
 
@@ -153,7 +153,7 @@ def test_early_exact_word_is_independent_of_collision():
 
 
 def test_branch_packet_survives_failure(tmp_path, monkeypatch):
-    import frontier_lab.event_prediction.temporal_record as recorder
+    import benchmarks.event_prediction.temporal_record as recorder
     check = recorder.same
 
     def challenge(a, b, message):

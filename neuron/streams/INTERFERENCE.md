@@ -81,7 +81,7 @@ If |J|+2 ≤ d, a path for every k outside J∪{i} is also available.
 
 Both identities telescope. The direct measurement and these paths use disjoint edges for a fixed target, giving d estimates in the top layer and N elsewhere. Thus two valid distinct tables must differ on at least d entries. Up to e corrupted scalar measurements and u known erasures, 2e+u<d, leave a strict majority of correct surviving estimates at every edge. This result concerns changes to a **whole scalar count per preparation**, not independent errors in individual synapses. Shared biases can corrupt many preparations at once.
 
-[The decoder](../../frontier_lab/event_prediction/incidence.py) requires exact consistency before it returns a support multiset. A separate diagnostic checks redundancy and identifies any proposed changes. An experiment with a wrong measurement still fails its raw test. Never replace a missing record in the archive by an inferred count.
+[The decoder](../../benchmarks/event_prediction/incidence.py) requires exact consistency before it returns a support multiset. A separate diagnostic checks redundancy and identifies any proposed changes. An experiment with a wrong measurement still fails its raw test. Never replace a missing record in the archive by an inferred count.
 
 ### Two distance calculations
 

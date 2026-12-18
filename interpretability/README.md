@@ -1,6 +1,6 @@
 # Mechanistic Interpretability (`interpretability/`)
 
-Investigating mechanistic interpretability, engram localization, superposition geometry, and real-time causal steerability of **PAULA+ALERM spiking brains** (`frontier_lab/paula_spiking_network.py`).
+Investigating mechanistic interpretability, engram localization, superposition geometry, and real-time causal steerability of **PAULA+ALERM spiking brains** (`benchmarks/paula_spiking_network.py`).
 
 ## Scientific Discipline
 - **Causal verification:** Every interpretability finding is tested with causal ablation and steering interventions on held-out unseen speakers/trials against norm-matched and size-matched random controls.

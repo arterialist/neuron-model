@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction import steinmetz as st
+from benchmarks.event_prediction import steinmetz as st
 
 
 def test_subject_and_source_refusal(tmp_path):

@@ -7,9 +7,9 @@ import json
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.count_baselines import compare, ContextTree
-from frontier_lab.event_prediction.count_study import decode, probe_ids, run_order
-from frontier_lab.event_prediction.data import Cohort
+from benchmarks.event_prediction.count_baselines import compare, ContextTree
+from benchmarks.event_prediction.count_study import decode, probe_ids, run_order
+from benchmarks.event_prediction.data import Cohort
 from neuron.streams.evidence import EvidenceStream, PERIOD, LEVELS, VARIANTS, MAX_SAMPLES, ETA
 
 

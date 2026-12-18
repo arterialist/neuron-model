@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from frontier_lab.event_prediction.port_study import (
+from benchmarks.event_prediction.port_study import (
     CHANNELS, circuit, data, observe, crossing_reference, SCALE,
 )
 

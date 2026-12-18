@@ -1,6 +1,6 @@
 # Distinguishing bounded learning rules through a single threshold
 
-**Theory · PAULA core project · 17 December 2026 UTC.** The result concerns an ideal intervention and a calibrated observation. There are no recording or simulation results in this note. It follows the [interference study](../../frontier_lab/event_prediction/INTERFERENCE_REPORT.md) and the [research protocol](../../RESEARCH_PROTOCOL.md).
+**Theory · PAULA core project · 17 December 2026 UTC.** The result concerns an ideal intervention and a calibrated observation. There are no recording or simulation results in this note. It follows the [interference study](../../benchmarks/event_prediction/INTERFERENCE_REPORT.md) and the [research protocol](../../RESEARCH_PROTOCOL.md).
 
 ## The experimental question
 
@@ -65,7 +65,7 @@ The first endpoint factors exactly as $F(L)=(1-a)bP$ where $P=(S+8)(1+ab)-Ab(1+a
 
 A box with $L\ge t$ has no eligible $X$. Else the first test proves the lower endpoint. The second proves either nonnegative slope or the upper endpoint.
 
-[Exact code](../../frontier_lab/event_prediction/binary_identification.py) writes each polynomial in the tensor Bernstein basis. For degree $(m,n)$, replace $a^k b^\ell$ at coefficient $(i,j)$ by $\binom{i}{k}\binom{j}{\ell}/[\binom{m}{k}\binom{n}{\ell}]$ with absent terms zero. This identity follows by expanding each binomial and summing. The basis functions are nonnegative and sum to one. Accept a box if at least one polynomial in the disjunction has only nonnegative coefficients there. Otherwise split at the midpoint of both axes by repeated adjacent averaging, the de Casteljau subdivision identity. Recurse on **all four** children with exact fractions. An unresolved leaf raises an error. This certifies the continuum, including edges.
+[Exact code](../../benchmarks/event_prediction/binary_identification.py) writes each polynomial in the tensor Bernstein basis. For degree $(m,n)$, replace $a^k b^\ell$ at coefficient $(i,j)$ by $\binom{i}{k}\binom{j}{\ell}/[\binom{m}{k}\binom{n}{\ell}]$ with absent terms zero. This identity follows by expanding each binomial and summing. The basis functions are nonnegative and sum to one. Accept a box if at least one polynomial in the disjunction has only nonnegative coefficients there. Otherwise split at the midpoint of both axes by repeated adjacent averaging, the de Casteljau subdivision identity. Recurse on **all four** children with exact fractions. An unresolved leaf raises an error. This certifies the continuum, including edges.
 
 | $t$ | $c$ | First test, boxes / maximum depth | Second test |
 |---:|---:|---:|---:|
@@ -133,7 +133,7 @@ Omit terms with a negative count or unreachable suffix. This is exact by conditi
 
 To lower-bound $P_1$, count the U events after the **last zero** in the first gap, including the starting zero as a possible last visit. If this count is $v$, then $1\le v\le p$ and at most $v-1$ depressions follow that zero. No depression is wasted at zero in this suffix. Thus $P_1\ge v b^{v-1}$. For $v=1,2$ choose $b=1/2$, yielding at least one. For $v\ge3$ choose $b=3/4$, yielding at least $p(3/4)^{p-1}$ since the sequence is nonincreasing from three onward.
 
-These rules cover every remaining class. The [finite calculation](../../frontier_lab/event_prediction/binary_identification.py) enumerates all positive $p,d,q,e$ passing the filters $m\ge4$, $pe\le dq$ and $e\ge\min(q+1,4)$. It checks the short suffix for all 665 classes and the long suffix for all 135 with $p\ge3$. The smallest certified $K$ and $J$ are respectively $20085/16777216$ and $2095047/8388608$, both strictly positive. This proves the cheaper-word obstruction.
+These rules cover every remaining class. The [finite calculation](../../benchmarks/event_prediction/binary_identification.py) enumerates all positive $p,d,q,e$ passing the filters $m\ge4$, $pe\le dq$ and $e\ge\min(q+1,4)$. It checks the short suffix for all 665 classes and the long suffix for all 135 with $p\ge3$. The smallest certified $K$ and $J$ are respectively $20085/16777216$ and $2095047/8388608$, both strictly positive. This proves the cheaper-word obstruction.
 
 ### Adaptation
 
@@ -156,7 +156,7 @@ Independent symmetric **post-threshold** bit flips with probability $f<1/2$ give
 From the `neuron-model` root with the locked development environment and Lean toolchain installed,
 
 ```sh
-uv run --frozen python -m frontier_lab.event_prediction.binary_identification
+uv run --frozen python -m benchmarks.event_prediction.binary_identification
 uv run --frozen --extra dev python -m pytest -q tests/test_binary_identification.py
 cd formal
 lake build

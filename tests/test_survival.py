@@ -3,7 +3,7 @@ from itertools import product, permutations
 
 import numpy as np
 
-from frontier_lab.local_learning.survival import (both, partition, score_future,
+from benchmarks.local_learning.survival import (both, partition, score_future,
                                                 signed, transitions)
 
 

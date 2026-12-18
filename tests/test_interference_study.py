@@ -8,12 +8,12 @@ import numpy as np
 import pytest
 
 from neuron.streams.interference import deliver, afferents
-from frontier_lab.event_prediction import interference_study as study
-from frontier_lab.event_prediction.interference_certificate import audit, selected
-from frontier_lab.event_prediction.interference_design import Panel, stimulus, CASES, partitions
-from frontier_lab.event_prediction.interference_export import export, invert, isolated
-from frontier_lab.event_prediction.interference_record import initial, observe, confirm
-from frontier_lab.event_prediction.interference_score import distance, score, inversion, Checks
+from benchmarks.event_prediction import interference_study as study
+from benchmarks.event_prediction.interference_certificate import audit, selected
+from benchmarks.event_prediction.interference_design import Panel, stimulus, CASES, partitions
+from benchmarks.event_prediction.interference_export import export, invert, isolated
+from benchmarks.event_prediction.interference_record import initial, observe, confirm
+from benchmarks.event_prediction.interference_score import distance, score, inversion, Checks
 
 
 RING = tuple(tuple(sorted((j, (j+1) % 8))) for j in range(8))

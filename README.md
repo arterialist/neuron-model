@@ -31,7 +31,7 @@ All experiments run without backpropagation, data augmentation, or replay buffer
 ## Repository Structure
 
 - `neuron/`: Core graph-based PAULA neuron implementation and ablation registry (with optional Rust acceleration in `rust/`).
-- `frontier_lab/`: Temporal spiking network engine (`PAULASpikingLayer`, single-clock `PAULAConnectome`), native Rust streaming kernels (`paula_spiking_rs/`), continual learning, predictive world models, and multi-seed benchmark scripts (`exp*.py`).
+- `benchmarks/`: Temporal spiking network engine (`PAULASpikingLayer`, single-clock `PAULAConnectome`), native Rust streaming kernels (`paula_spiking_rs/`), continual learning, predictive world models, and multi-seed benchmark scripts (`exp*.py`).
 - `formal/`: Cross-language specification and numerical parity suite (`verify_ports.py`) verifying Pure Python, Compiled Rust, and PyTorch equivalence.
 - `interpretability/`: Mechanistic interpretability suite studying superposition, static-connectome engram bottlenecks, and causal delay/neuron ablation scaling on PAULA networks.
 - `snn_classification_realtime/`: Activity recording, dataset tooling, and earlier image-classification pipeline.
@@ -49,7 +49,7 @@ cd neuron-model
 uv sync --extra dev
 
 # Optional: build the native Rust streaming kernel (11.5x single-sample speedup)
-bash frontier_lab/paula_spiking_rs/build.sh
+bash benchmarks/paula_spiking_rs/build.sh
 
 # Optional: include interactive CLI and web visualizer extras
 uv sync --all-extras
@@ -64,16 +64,16 @@ uv sync --all-extras
 uv run pytest tests/test_paula_spiking_network.py tests/test_paula_spiking_rs.py tests/test_rust_parity.py
 
 # Run equal-spike Temporal XOR / Spike Order / Interval Discrimination (no external dataset needed)
-uv run python frontier_lab/exp6a_paula_temporal_causality.py
+uv run python benchmarks/exp6a_paula_temporal_causality.py
 
 # Run SHD speech recognition (SHD auto-downloads on first run; --mode full runs all 3 seeds)
-uv run python frontier_lab/exp11a_resonant_hdp_paula_shd_ssc.py --mode val
+uv run python benchmarks/exp11a_resonant_hdp_paula_shd_ssc.py --mode val
 
 # Run zero-replay continual learning (SHD, DVS N-MNIST, SSC-14)
-uv run python frontier_lab/exp12b_hlop_sleep_continual_paula.py
+uv run python benchmarks/exp12b_hlop_sleep_continual_paula.py
 
 # Run unified single-clock PAULAConnectome verification (LC-NE continual learning, syntax, hippocampal maps)
-uv run python frontier_lab/exp19_unified_connectome_verification.py
+uv run python benchmarks/exp19_unified_connectome_verification.py
 ```
 
 See [REPRODUCIBILITY.md](REPRODUCIBILITY.md) for dataset setup and exact reproduction commands for every experiment and table in the preprint.
@@ -90,7 +90,7 @@ Some utilities in this repo are still evolving:
 
 This started as a solo project, and there is far more to explore than one person can cover alone.
 
-- **Researchers:** Test the model on new temporal or embodied tasks, try to break it, and inspect the scripts in `frontier_lab/`.
+- **Researchers:** Test the model on new temporal or embodied tasks, try to break it, and inspect the scripts in `benchmarks/`.
 - **Developers:** Help improve tooling, visualizations, or ergonomics.
 - **Theorists & curious minds:** Challenge the assumptions, open an issue, or start a discussion.
 

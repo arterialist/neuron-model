@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from formal.verify_ports import FIELDS, max_err, max_err_connectome
-from frontier_lab.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
+from benchmarks.paula_spiking_network import PAULAConnectome, PAULASpikingConfig
 
 
 def test_trace_shape_and_event_checks():
