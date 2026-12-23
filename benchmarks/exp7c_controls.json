@@ -1,0 +1,30 @@
+{
+  "dataset": "SHD official 80-bin x 140-ch",
+  "n_train": 8156,
+  "n_test": 2264,
+  "batch_size": 32,
+  "horizons": {
+    "h1": {
+      "persistence_mse": 1.6670276094490373,
+      "template_mse": 2.388476190432696,
+      "template_drop_pct": -43.277542429072426,
+      "affine_mse": 1.4483693636639017,
+      "affine_drop_pct": 13.116654130125859
+    },
+    "h3": {
+      "persistence_mse": 2.7960434564402408,
+      "template_mse": 2.412115664549277,
+      "template_drop_pct": 13.731109615147341,
+      "affine_mse": 2.1930526041648757,
+      "affine_drop_pct": 21.565861248918416
+    },
+    "h5": {
+      "persistence_mse": 3.5090261278018144,
+      "template_mse": 2.2882188608948613,
+      "template_drop_pct": 34.790486660517196,
+      "affine_mse": 2.4981809871297487,
+      "affine_drop_pct": 28.80699954506457
+    }
+  },
+  "count_envelope_reversal_auroc": 0.9999959029954176
+}
