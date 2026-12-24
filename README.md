@@ -4,7 +4,7 @@
 >
 > _Part of the Artificial Life Research Initiative._
 >
-> **Flagship Preprint (Web + PDF):** [al.arteriali.st/blog/paula-alerm](https://al.arteriali.st/blog/paula-alerm) · [paula-alerm.pdf](https://al.arteriali.st/blog/papers/paula-alerm.pdf)  
+> **PAULA and ALERM** · [al.arteriali.st/blog/paula-alerm](https://al.arteriali.st/blog/paula-alerm) · [paula-alerm.pdf](https://al.arteriali.st/blog/papers/paula-alerm.pdf) · [Source and results](https://al.arteriali.st/blog/papers/paula-alerm-arxiv.tar.gz)
 > **Foundational Papers:** [PAULA](https://al.arteriali.st/blog/paula-paper) · [ALERM](https://al.arteriali.st/blog/alerm-framework)
 
 PAULA is a biologically inspired spiking neural network built to explore the **ALERM** framework (Architecture, Learning, Energy, Recall, Memory). It operates on continuous spike streams using local learning rules, adaptive timing delays, homeostatic firing, and sparse activity, with no backpropagation.
@@ -15,12 +15,12 @@ The goal is a single local neural substrate that processes temporal data, adapts
 
 ## Key Capabilities
 
-All experiments run without backpropagation, data augmentation, or replay buffers:
+The speech benchmark extends the original PAULA neuron. It keeps delayed inputs, leaky integration and refractory spiking. A three-factor update driven by input traces, threshold proximity and feedback replaces the original time window for choosing the sign of plasticity.
 
-- **Temporal audio & event vision:** Reaches 88.5% on 20-class Spiking Heidelberg Digits (SHD), 44.6% on 35-class Spiking Speech Commands (2.53 spikes/neuron), and 96.2% on DVS N-MNIST (1.15 spikes/neuron).
-- **Gain invariance:** Local divisive E–I shunting keeps accuracy strictly flat (0.0% drop) across 10x and 0.1x shifts in input amplitude.
-- **Zero-replay & boundary-free continual learning:** Learns sequential tasks without storing past examples or task IDs (85.8% frozen / 84.4% live on 5-task DVS N-MNIST; 46.8% frozen / 45.7% live HLOP on 10-task SHD), including spiking LC–NE novelty consolidation across variable-length streams.
-- **Label-free world models & cognitive maps:** Predicts future sensory spike streams (34%–53% error reduction, 0.937 time-reversal AUROC), binds audio and vision bidirectionally, solves unseen-digit recursive syntax (0.975 AUROC) and cue-free rule switching (0.886 AUROC), and runs single-clock hippocampal planning with 0%-data SWR sleep consolidation and zero-shot obstacle detours.
+- **Speech and event vision.** On Spiking Heidelberg Digits (SHD), a trained readout over frozen random weights reaches 82.57%. Unlabeled pretraining raises this to 85.09% and supervised hidden updates with fixed delays to 87.18%. Separate networks reach 48.13% on SSC-35 and 66.32% on DVS128 Gesture.
+- **Timing.** Adaptive delays give 86.87% in the matched two-thread comparison. Six PyTorch threads reproduce the archived 88.49% on the test machine. Floating-point rounding during pretraining changes later spike decisions. See the [retraining records](benchmarks/g0_replay.json) and [replication guide](REPRODUCIBILITY.md).
+- **Cross-modal prediction.** Training on class-matched spoken and handwritten digits raises first-choice digit-class retrieval from 13.10% to 21.22%. Exact-image retrieval remains near chance.
+- **Continual memory.** Without storing past examples, a protected readout on fixed hidden weights reaches 46.81% mean final accuracy across ten SHD tasks and 12.32% on the first task.
 
 ## Related Projects
 
@@ -37,7 +37,7 @@ All experiments run without backpropagation, data augmentation, or replay buffer
 - `snn_classification_realtime/`: Activity recording, dataset tooling, and earlier image-classification pipeline.
 - `cli/`: Interactive command-line interface and web visualizer (`cli/web_viz/`).
 - `tests/`: Unit and parity test suite.
-- `REPRODUCIBILITY.md`: Complete end-to-end reproduction guide for all benchmarks in the PAULA+ALERM preprint.
+- `REPRODUCIBILITY.md`: Setup, matched controls and links to the versioned experiment records.
 
 ## Getting Started
 
@@ -64,19 +64,19 @@ uv sync --all-extras
 uv run pytest tests/test_paula_spiking_network.py tests/test_paula_spiking_rs.py tests/test_rust_parity.py
 
 # Run equal-spike Temporal XOR / Spike Order / Interval Discrimination (no external dataset needed)
-uv run python benchmarks/exp6a_paula_temporal_causality.py
+uv run python -m benchmarks.exp6a_paula_temporal_causality
 
 # Run SHD speech recognition (SHD auto-downloads on first run; --mode full runs all 3 seeds)
-uv run python benchmarks/exp11a_resonant_hdp_paula_shd_ssc.py --mode val
+uv run python -m benchmarks.exp11a_resonant_hdp_paula_shd_ssc --mode val
 
 # Run zero-replay continual learning (SHD, DVS N-MNIST, SSC-14)
-uv run python benchmarks/exp12b_hlop_sleep_continual_paula.py
+uv run python -m benchmarks.exp12b_hlop_sleep_continual_paula
 
 # Run unified single-clock PAULAConnectome verification (LC-NE continual learning, syntax, hippocampal maps)
-uv run python benchmarks/exp19_unified_connectome_verification.py
+uv run python -m benchmarks.exp19_unified_connectome_verification
 ```
 
-See [REPRODUCIBILITY.md](REPRODUCIBILITY.md) for dataset setup and exact reproduction commands for every experiment and table in the preprint.
+See [REPRODUCIBILITY.md](REPRODUCIBILITY.md) for dataset setup, training commands and the guide to the archived experiments.
 
 ## Experimental Components
 

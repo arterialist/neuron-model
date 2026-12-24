@@ -1,0 +1,114 @@
+{
+  "batches": 8,
+  "tensors": [
+    "u_i_info",
+    "delays",
+    "W_rec",
+    "v_w",
+    "v_d",
+    "v_rec",
+    "F_avg",
+    "W_pred_aux",
+    "v_pred_aux",
+    "R_pred_aux",
+    "delta_vec",
+    "inv_lambda_vec",
+    "u_i_retro",
+    "rec_mask",
+    "lpl_mu",
+    "lpl_var",
+    "M_vector"
+  ],
+  "comparisons": [
+    {
+      "seed": 11,
+      "initial_tensors_equal": true,
+      "old_and_new_agree_by_threads": {
+        "2": true,
+        "6": true
+      },
+      "first_different_update": 1,
+      "two_means_at_two_restore_two_thread_trace": true,
+      "identical_spikes_through_probe": true,
+      "rms_local_and_task": {
+        "two": [
+          0.6838509440422058,
+          0.7902463674545288
+        ],
+        "six": [
+          0.683850884437561,
+          0.790246307849884
+        ]
+      },
+      "tensors_changed": [
+        "u_i_info",
+        "delays",
+        "W_rec",
+        "v_w",
+        "v_d",
+        "v_rec",
+        "M_vector"
+      ]
+    },
+    {
+      "seed": 23,
+      "initial_tensors_equal": true,
+      "old_and_new_agree_by_threads": {
+        "2": true,
+        "6": true
+      },
+      "first_different_update": 7,
+      "two_means_at_two_restore_two_thread_trace": true,
+      "identical_spikes_through_probe": true,
+      "rms_local_and_task": {
+        "two": [
+          0.8981938362121582,
+          0.5349918603897095
+        ],
+        "six": [
+          0.8981937766075134,
+          0.5349918603897095
+        ]
+      },
+      "tensors_changed": [
+        "u_i_info",
+        "delays",
+        "W_rec",
+        "v_w",
+        "v_d",
+        "v_rec",
+        "M_vector"
+      ]
+    },
+    {
+      "seed": 44,
+      "initial_tensors_equal": true,
+      "old_and_new_agree_by_threads": {
+        "2": true,
+        "6": true
+      },
+      "first_different_update": 6,
+      "two_means_at_two_restore_two_thread_trace": true,
+      "identical_spikes_through_probe": true,
+      "rms_local_and_task": {
+        "two": [
+          0.9174989461898804,
+          0.5737448334693909
+        ],
+        "six": [
+          0.9174990057945251,
+          0.5737448334693909
+        ]
+      },
+      "tensors_changed": [
+        "u_i_info",
+        "delays",
+        "W_rec",
+        "v_w",
+        "v_d",
+        "v_rec",
+        "M_vector"
+      ]
+    }
+  ]
+}
